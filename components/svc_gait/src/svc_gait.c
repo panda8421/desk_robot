@@ -1,13 +1,16 @@
 /**
  * @file    svc_gait.c
- * @brief   步态服务实现：模拟 GoBLE APP 通过 UART 驱动六足 ATmega328P
+ * @brief   步态服务实现：ESP32 作为 BLE Central 扮演手机 APP，经蓝牙模块驱动六足 ATmega328P
  *
- * ## 协议说明（逆向自 AR6 资料包 GoBLE.cpp / AR6-PS2control-code.ino）
+ * ## 协议说明（逆向自 AR6 资料包 GoBLE.cpp / AR6-PS2control-code.ino / ble.ino）
  *
- * ATmega 固件原设计由手机 APP 经 CC2541 蓝牙模块透传指令；ESP32 直接连线
- * 顶替"APP + 蓝牙模块"，按相同格式发包即可，ATmega 固件无需改动。
+ * 六足控制板上插着 BLE 透传模块（GoBLE 生态，配置见资料包 08APP/ble.ino）：
+ *   服务 UUID 0xDFB0，写特征值 0xDFB1，模块<->ATmega 串口 115200。
+ * 手机 huaBLE/GoBLE APP 经该模块透传 GoBLE 包控制 ATmega；本组件让 ESP32
+ * 作为 BLE Central 连接同一模块，向 0xDFB1 特征值写入相同格式的包，
+ * 效果与手机 APP 完全一致，ATmega 固件与接线均无需改动。
  *
- * GoBLE 包格式（长度 10+N 字节，115200 8N1）：
+ * GoBLE 包格式（长度 10+N 字节）：
  *   [0]=0x55  [1]=0xAA  [2]=0x11
  *   [3]=N 按下按钮数(0~5)
  *   [4]=摇杆状态占位(固定 0)
@@ -20,6 +23,13 @@
  *   按钮1~4 切换步态子模式 / 按钮5 进走路模式 / 按钮6 进跳舞模式
  *   开机默认 MODE_WALK，直接发摇杆包即可行走。
  *
+ * ## 连接策略
+ *
+ * 启动后自动扫描：默认按广播中携带的 16 位服务 UUID 0xDFB0 匹配模块；
+ * 若 CONFIG_SVC_GAIT_BLE_NAME 非空则改用广播名匹配。连接后做服务发现，
+ * 拿到 0xDFB1 特征值句柄即可写入。断线自动回到扫描状态重连。
+ * 包长最大 11 字节，默认 ATT MTU(23) 足够，无需 MTU 交换。
+ *
  * 安全机制（原厂固件自带）：1s 无有效包自动站定，15s 重置连接。
  * 因此本组件以 20Hz 周期持续发包，空闲发"停止"包维持链路。
  */
@@ -31,10 +41,17 @@
 #include "esp_log.h"
 #include "esp_check.h"
 #include "esp_console.h"
-#include "driver/uart.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "console_cmd.h"
+
+/* NimBLE */
+#include "nimble/nimble_port.h"
+#include "nimble/nimble_port_freertos.h"
+#include "host/ble_hs.h"
+#include "host/ble_gap.h"
+#include "host/ble_gatt.h"
+#include "services/gap/ble_svc_gap.h"
 
 static const char *TAG = "svc_gait";
 
@@ -57,12 +74,33 @@ static const char *TAG = "svc_gait";
 #define JOY_HIGH  255
 #define JOY_LOW   0
 
+/* ---- GoBLE 服务/特征值（模块 AT 配置，见 ble.ino） ---- */
+static const ble_uuid16_t UUID_SVC_GOBLE = BLE_UUID16_INIT(0xDFB0);
+static const ble_uuid16_t UUID_CHR_GOBLE = BLE_UUID16_INIT(0xDFB1);
+
+/* ---- 连接参数：30~45ms 连接间隔，兼顾指令延迟与共存带宽 ---- */
+static const struct ble_gap_conn_params s_conn_params = {
+    .scan_itvl        = 0x30,
+    .scan_window      = 0x30,
+    .itvl_min         = 24,        /* 30ms（单位 1.25ms） */
+    .itvl_max         = 36,        /* 45ms */
+    .latency          = 0,
+    .supervision_timeout = 400,    /* 4s（单位 10ms） */
+    .min_ce_len       = 0,
+    .max_ce_len       = 0,
+};
+
 /* ---- 私有状态 ---- */
 typedef struct {
-    bool            initialized;
-    bool            running;
-    bool            loopback_busy;         /* 回环测试期间暂停周期发送 */
-    TaskHandle_t    task_handle;
+    bool             initialized;
+    bool             running;
+    /* BLE 链路状态 */
+    volatile bool    ble_ready;            /* 0xDFB1 特征值发现完成，可写入 */
+    volatile bool    scanning;
+    volatile int16_t conn_handle;          /* -1 = 未连接 */
+    uint16_t         val_handle;           /* 0xDFB1 特征值句柄 */
+    ble_addr_t       peer_addr;            /* 对端模块地址（日志用） */
+    /* 业务状态 */
     volatile uint8_t motion;               /* svc_gait_motion_t */
     volatile uint8_t btn_id;               /* 注入中的按钮 ID（0=无） */
     volatile uint8_t btn_cycles_left;      /* 剩余注入周期数 */
@@ -70,11 +108,20 @@ typedef struct {
 
 static svc_gait_ctx_t s_ctx;
 
+/* ---- 前向声明（GAP/服务/特征值回调互相引用） ---- */
+static int gait_gap_event(struct ble_gap_event *event, void *arg);
+static int gait_disc_svc_cb(uint16_t conn_handle,
+                            const struct ble_gatt_error *error,
+                            const struct ble_gatt_svc *service, void *arg);
+static int gait_disc_chr_cb(uint16_t conn_handle,
+                            const struct ble_gatt_error *error,
+                            const struct ble_gatt_chr *chr, void *arg);
+
 /* ---- GoBLE 组包 ---- */
 
 /**
  * @brief  构造一帧 GoBLE 包
- * @param  buf       输出缓冲（至少 GOBLE_BASE_LEN+5 字节）
+ * @param  buf       输出缓冲（至少 GOBLE_BASE_LEN+1 字节）
  * @param  joy_x     摇杆 X (0~255)
  * @param  joy_y     摇杆 Y (0~255)
  * @param  btn_id    注入按钮 ID（0 表示无按键）
@@ -117,16 +164,199 @@ static void motion_to_joystick(uint8_t motion, uint8_t *x, uint8_t *y)
     }
 }
 
+/* ---- BLE：写入一帧 ---- */
+static void gait_ble_send(const uint8_t *pkt, size_t len)
+{
+    int rc = ble_gattc_write_no_rsp_flat(s_ctx.conn_handle, s_ctx.val_handle,
+                                         pkt, (uint16_t)len);
+    if (rc != 0) {
+        /* 写失败大概率是刚好掉线，等 GAP 事件触发重连 */
+        ESP_LOGD(TAG, "write rc=%d", rc);
+    }
+}
+
+/* ---- BLE：扫描启动 ---- */
+static void gait_ble_start_scan(void)
+{
+    if (s_ctx.scanning || s_ctx.conn_handle >= 0) {
+        return;
+    }
+    uint8_t own_addr_type;
+    ble_hs_id_infer_auto(0, &own_addr_type);
+
+    struct ble_gap_disc_params disc_params = {
+        .itvl                     = 0x60,   /* 60ms */
+        .window                   = 0x30,   /* 30ms，占空 50% */
+        .filter_policy            = 0,
+        .limited                  = 0,
+        .passive                  = 0,      /* 主动扫描，取广播名 */
+        .filter_duplicates        = 1,
+    };
+    int rc = ble_gap_disc(own_addr_type, BLE_HS_FOREVER, &disc_params,
+                          gait_gap_event, NULL);
+    if (rc == 0) {
+        s_ctx.scanning = true;
+        ESP_LOGI(TAG, "ble scanning for GoBLE module...");
+    } else {
+        ESP_LOGW(TAG, "scan start rc=%d", rc);
+    }
+}
+
+/* ---- BLE：广播解析与设备匹配 ---- */
+static bool adv_match(const struct ble_gap_disc_desc *desc)
+{
+    struct ble_hs_adv_fields fields;
+    if (ble_hs_adv_parse_fields(&fields, desc->data, desc->length_data) != 0) {
+        return false;
+    }
+
+    /* 广播名（调试时能看到周围所有 BLE 设备名，方便核对） */
+    if (fields.name_len > 0) {
+        char name[32] = {0};
+        size_t n = (fields.name_len < sizeof(name) - 1) ? fields.name_len : sizeof(name) - 1;
+        memcpy(name, fields.name, n);
+        ESP_LOGI(TAG, "adv: name=\"%s\" rssi=%d", name, desc->rssi);
+        const char *want = CONFIG_SVC_GAIT_BLE_NAME;
+        if (want[0] != '\0') {
+            return (strcmp(name, want) == 0);
+        }
+    }
+
+    /* 未配置名字：按广播中的 GoBLE 服务 UUID 0xDFB0 匹配 */
+    if (fields.num_uuids16 > 0) {
+        for (int i = 0; i < fields.num_uuids16; i++) {
+            if (ble_uuid_cmp(&fields.uuids16[i].u, &UUID_SVC_GOBLE.u) == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* ---- BLE：GAP 事件（扫描 + 连接状态） ---- */
+static int gait_gap_event(struct ble_gap_event *event, void *arg)
+{
+    (void)arg;
+    switch (event->type) {
+
+    case BLE_GAP_EVENT_DISC:
+        if (adv_match(&event->disc)) {
+            s_ctx.peer_addr = event->disc.addr;
+            ESP_LOGI(TAG, "GoBLE module found, connecting...");
+            ble_gap_disc_cancel();
+            s_ctx.scanning = false;
+            ble_gap_connect(BLE_OWN_ADDR_PUBLIC, &event->disc.addr,
+                            30000, &s_conn_params, gait_gap_event, NULL);
+        }
+        return 0;
+
+    case BLE_GAP_EVENT_CONNECT:
+        s_ctx.scanning = false;
+        if (event->connect.status == 0) {
+            s_ctx.conn_handle = event->connect.conn_handle;
+            s_ctx.ble_ready = false;
+            ESP_LOGI(TAG, "connected, discovering service 0xDFB0...");
+            /* 服务发现：定位 GoBLE 服务句柄区间 */
+            ble_gattc_disc_svc_by_uuid(s_ctx.conn_handle,
+                                       &UUID_SVC_GOBLE.u,
+                                       gait_disc_svc_cb, NULL);
+        } else {
+            ESP_LOGW(TAG, "connect failed rc=%d, rescan", event->connect.status);
+            s_ctx.conn_handle = -1;
+            gait_ble_start_scan();
+        }
+        return 0;
+
+    case BLE_GAP_EVENT_DISCONNECT:
+        if (s_ctx.conn_handle == event->disconnect.conn.conn_handle) {
+            ESP_LOGW(TAG, "disconnected (reason=0x%02x), rescan",
+                     event->disconnect.reason);
+            s_ctx.conn_handle = -1;
+            s_ctx.ble_ready = false;
+            s_ctx.val_handle = 0;
+        }
+        gait_ble_start_scan();
+        return 0;
+
+    default:
+        return 0;
+    }
+}
+
+/* ---- BLE：服务发现回调 ---- */
+static int gait_disc_svc_cb(uint16_t conn_handle,
+                            const struct ble_gatt_error *error,
+                            const struct ble_gatt_svc *service, void *arg)
+{
+    (void)arg;
+    if (error->status != 0) {
+        ESP_LOGW(TAG, "svc discovery failed rc=%d", error->status);
+        ble_gap_terminate(conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+        return 0;
+    }
+    /* 找到 GoBLE 服务，继续发现其特征值 */
+    ble_gattc_disc_all_chrs(conn_handle, service->start_handle,
+                            service->end_handle, gait_disc_chr_cb, NULL);
+    return 0;
+}
+
+/* ---- BLE：特征值发现回调 ---- */
+static int gait_disc_chr_cb(uint16_t conn_handle,
+                            const struct ble_gatt_error *error,
+                            const struct ble_gatt_chr *chr, void *arg)
+{
+    (void)arg;
+    if (error->status != 0) {
+        ESP_LOGW(TAG, "chr discovery failed rc=%d", error->status);
+        ble_gap_terminate(conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+        return 0;
+    }
+    if (chr == NULL) {
+        /* 发现结束：若始终没找到 0xDFB1 则断开重连 */
+        if (!s_ctx.ble_ready) {
+            ESP_LOGW(TAG, "chr 0xDFB1 not found, reconnect");
+            ble_gap_terminate(conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+        }
+        return 0;
+    }
+    if (ble_uuid_cmp(&chr->uuid.u, &UUID_CHR_GOBLE.u) == 0) {
+        s_ctx.val_handle = chr->val_handle;
+        s_ctx.ble_ready = true;
+        ESP_LOGI(TAG, "GoBLE link ready! peer=%02X:%02X:%02X:%02X:%02X:%02X val_handle=%u",
+                 s_ctx.peer_addr.val[5], s_ctx.peer_addr.val[4], s_ctx.peer_addr.val[3],
+                 s_ctx.peer_addr.val[2], s_ctx.peer_addr.val[1], s_ctx.peer_addr.val[0],
+                 s_ctx.val_handle);
+    }
+    return 0;
+}
+
+/* ---- BLE：协议栈回调 ---- */
+static void gait_on_stack_sync(void)
+{
+    /* 协议栈就绪，开始扫描 */
+    gait_ble_start_scan();
+}
+
+static void gait_on_stack_reset(int reason)
+{
+    ESP_LOGW(TAG, "host reset, reason=%d", reason);
+}
+
+static void gait_host_task(void *param)
+{
+    nimble_port_run();                  /* 返回即协议栈退出 */
+    nimble_port_freertos_deinit();
+}
+
 /* ---- 周期发送任务 ---- */
 static void svc_gait_task(void *arg)
 {
     (void)arg;
     const TickType_t period = pdMS_TO_TICKS(CONFIG_SVC_GAIT_PERIOD_MS);
     uint8_t pkt[GOBLE_BASE_LEN + 1];
-    uint8_t rx_discard[64];
 
     while (s_ctx.running) {
-        if (!s_ctx.loopback_busy) {
+        if (s_ctx.ble_ready) {
             uint8_t x, y;
             uint8_t btn = 0;
 
@@ -138,16 +368,9 @@ static void svc_gait_task(void *arg)
 
             motion_to_joystick(s_ctx.motion, &x, &y);
             size_t len = build_packet(pkt, x, y, btn);
-            uart_write_bytes(CONFIG_SVC_GAIT_UART_NUM, pkt, len);
-
-            /* RX 端会收到 ATmega 的调试打印（旋钮读数等杂讯），读出即丢弃，
-             * 防止 RX 缓冲积压； loopback 测试期间不丢弃 */
-            if (!s_ctx.loopback_busy) {
-                while (uart_read_bytes(CONFIG_SVC_GAIT_UART_NUM, rx_discard,
-                                       sizeof(rx_discard), 0) > 0) {
-                }
-            }
+            gait_ble_send(pkt, len);
         }
+        /* 未连接时不发包；ATmega 1s 收不到包自动站定（安全兜底） */
         vTaskDelay(period);
     }
     vTaskDelete(NULL);
@@ -160,30 +383,19 @@ esp_err_t svc_gait_init(void)
         return ESP_ERR_INVALID_STATE;
     }
 
-    uart_config_t uart_cfg = {
-        .baud_rate  = CONFIG_SVC_GAIT_BAUD_RATE,
-        .data_bits  = UART_DATA_8_BITS,
-        .parity     = UART_PARITY_DISABLE,
-        .stop_bits  = UART_STOP_BITS_1,
-        .flow_ctrl  = UART_HW_FLOWCTRL_DISABLE,
-        .source_clk = UART_SCLK_DEFAULT,
-    };
-    ESP_RETURN_ON_ERROR(uart_param_config(CONFIG_SVC_GAIT_UART_NUM, &uart_cfg),
-                        TAG, "uart_param_config failed");
-    ESP_RETURN_ON_ERROR(uart_set_pin(CONFIG_SVC_GAIT_UART_NUM,
-                                     CONFIG_SVC_GAIT_TX_GPIO,
-                                     CONFIG_SVC_GAIT_RX_GPIO,
-                                     UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE),
-                        TAG, "uart_set_pin failed");
-    /* TX 同步写、RX 留缓冲接 ATmega 调试杂讯 */
-    ESP_RETURN_ON_ERROR(uart_driver_install(CONFIG_SVC_GAIT_UART_NUM, 256, 0, 0, NULL, 0),
-                        TAG, "uart_driver_install failed");
-
     s_ctx.motion = SVC_GAIT_MOTION_STOP;
+    s_ctx.conn_handle = -1;
+    s_ctx.val_handle = 0;
+
+    /* NimBLE 初始化（Controller + Host） */
+    ESP_RETURN_ON_ERROR(nimble_port_init(), TAG, "nimble_port_init failed");
+    ble_hs_cfg.sync_cb  = gait_on_stack_sync;
+    ble_hs_cfg.reset_cb = gait_on_stack_reset;
+    ble_svc_gap_device_name_set("desk-robot");
+    nimble_port_freertos_init(gait_host_task);
+
     s_ctx.initialized = true;
-    ESP_LOGI(TAG, "init done, uart%d tx=IO%d rx=IO%d @%d",
-             CONFIG_SVC_GAIT_UART_NUM, CONFIG_SVC_GAIT_TX_GPIO,
-             CONFIG_SVC_GAIT_RX_GPIO, CONFIG_SVC_GAIT_BAUD_RATE);
+    ESP_LOGI(TAG, "init done (ble central, svc=0xDFB0 chr=0xDFB1)");
     return ESP_OK;
 }
 
@@ -196,15 +408,14 @@ esp_err_t svc_gait_start(void)
     s_ctx.running = true;
     BaseType_t ret = xTaskCreate(svc_gait_task, "svc_gait",
                                  CONFIG_SVC_GAIT_TASK_STACK_SIZE, NULL,
-                                 CONFIG_SVC_GAIT_TASK_PRIORITY,
-                                 &s_ctx.task_handle);
+                                 CONFIG_SVC_GAIT_TASK_PRIORITY, NULL);
     return (ret == pdPASS) ? ESP_OK : ESP_FAIL;
 }
 
 esp_err_t svc_gait_stop(void)
 {
     s_ctx.running = false;
-    /* 发送停止后 ATmega 1s 内自动站定（原厂安全兜底） */
+    /* 停止后 ATmega 1s 内自动站定（原厂安全兜底） */
     return ESP_OK;
 }
 
@@ -212,7 +423,9 @@ esp_err_t svc_gait_deinit(void)
 {
     s_ctx.initialized = false;
     s_ctx.running = false;
-    uart_driver_delete(CONFIG_SVC_GAIT_UART_NUM);
+    if (s_ctx.conn_handle >= 0) {
+        ble_gap_terminate(s_ctx.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+    }
     return ESP_OK;
 }
 
@@ -279,53 +492,10 @@ static const char *motion_name(uint8_t motion)
     }
 }
 
-/**
- * @brief  回环自测：TX(GPIO6) 用杜邦线短接 RX(GPIO7)，自发自收核对字节。
- *         无需六足在场，即可验证 UART 配置与组包格式正确。
- */
-static int cmd_gait_loopback(void)
-{
-    if (!s_ctx.initialized) {
-        printf("service not ready\n");
-        return 1;
-    }
-
-    s_ctx.loopback_busy = true;
-    vTaskDelay(pdMS_TO_TICKS(2 * CONFIG_SVC_GAIT_PERIOD_MS)); /* 等任务跳过一个周期 */
-    uart_flush_input(CONFIG_SVC_GAIT_UART_NUM);
-
-    uint8_t tx[GOBLE_BASE_LEN + 1];
-    size_t tx_len = build_packet(tx, 42, 200, 0);   /* 特征值便于肉眼核对 */
-    uart_write_bytes(CONFIG_SVC_GAIT_UART_NUM, tx, tx_len);
-
-    uint8_t rx[GOBLE_BASE_LEN + 1] = {0};
-    int rx_len = uart_read_bytes(CONFIG_SVC_GAIT_UART_NUM, rx, tx_len,
-                                 pdMS_TO_TICKS(500));
-    s_ctx.loopback_busy = false;
-
-    printf("tx(%u):", (unsigned)tx_len);
-    for (size_t i = 0; i < tx_len; i++) printf(" %02X", tx[i]);
-    printf("\n");
-    if (rx_len <= 0) {
-        printf("rx: nothing (check jumper between IO%d and IO%d)\n",
-               CONFIG_SVC_GAIT_TX_GPIO, CONFIG_SVC_GAIT_RX_GPIO);
-        return 1;
-    }
-    printf("rx(%d):", rx_len);
-    for (int i = 0; i < rx_len; i++) printf(" %02X", rx[i]);
-    printf("\n");
-    if (rx_len == (int)tx_len && memcmp(tx, rx, tx_len) == 0) {
-        printf("LOOPBACK OK\n");
-        return 0;
-    }
-    printf("LOOPBACK MISMATCH\n");
-    return 1;
-}
-
-/* 用法：gait fwd|back|left|right|stop|walk|dance|status
+/* 用法：gait fwd|back|left|right|stop|walk|dance|sub|send|status|ble
  *       gait sub <1-4>    切步态子模式
  *       gait send <x> <y> 发原始摇杆值（0~255，调试协议用）
- *       gait loopback     TX-RX 短接自测（无需六足） */
+ *       gait ble          显示 BLE 链路状态 */
 static void print_usage(void)
 {
     printf("usage:\n"
@@ -334,7 +504,7 @@ static void print_usage(void)
            "  gait sub <1-4>           set gait submode\n"
            "  gait send <x> <y>        raw joystick values (0-255)\n"
            "  gait status              show current motion\n"
-           "  gait loopback            tx-rx jumper self test\n");
+           "  gait ble                 show BLE link state\n");
 }
 
 static int cmd_gait(int argc, char **argv)
@@ -398,6 +568,10 @@ static int cmd_gait(int argc, char **argv)
             print_usage();
             return 1;
         }
+        if (!s_ctx.ble_ready) {
+            printf("ble link not ready\n");
+            return 1;
+        }
         int x = atoi(argv[2]);
         int y = atoi(argv[3]);
         if (x < 0 || x > 255 || y < 0 || y > 255) {
@@ -406,7 +580,7 @@ static int cmd_gait(int argc, char **argv)
         }
         uint8_t pkt[GOBLE_BASE_LEN + 1];
         size_t len = build_packet(pkt, (uint8_t)x, (uint8_t)y, 0);
-        uart_write_bytes(CONFIG_SVC_GAIT_UART_NUM, pkt, len);
+        gait_ble_send(pkt, len);
         printf("sent x=%d y=%d (%u bytes)\n", x, y, (unsigned)len);
         return 0;
     }
@@ -420,8 +594,20 @@ static int cmd_gait(int argc, char **argv)
                s_ctx.btn_cycles_left > 0 ? " (btn injecting)" : "");
         return 0;
     }
-    if (strcmp(argv[1], "loopback") == 0) {
-        return cmd_gait_loopback();
+    if (strcmp(argv[1], "ble") == 0) {
+        if (s_ctx.ble_ready) {
+            printf("ble: connected peer=%02X:%02X:%02X:%02X:%02X:%02X val_handle=%u\n",
+                   s_ctx.peer_addr.val[5], s_ctx.peer_addr.val[4], s_ctx.peer_addr.val[3],
+                   s_ctx.peer_addr.val[2], s_ctx.peer_addr.val[1], s_ctx.peer_addr.val[0],
+                   s_ctx.val_handle);
+        } else if (s_ctx.scanning) {
+            printf("ble: scanning (name filter=\"%s\")\n", CONFIG_SVC_GAIT_BLE_NAME);
+        } else if (s_ctx.conn_handle >= 0) {
+            printf("ble: connected, discovering...\n");
+        } else {
+            printf("ble: idle (stack not synced or link down)\n");
+        }
+        return 0;
     }
 
     print_usage();
@@ -432,7 +618,7 @@ void svc_gait_register_console_cmds(void)
 {
     const esp_console_cmd_t cmd = {
         .command = "gait",
-        .help = "Hexapod gait control: gait fwd|back|left|right|stop|walk|dance|sub|send|status|loopback",
+        .help = "Hexapod gait control: gait fwd|back|left|right|stop|walk|dance|sub|send|status|ble",
         .func = cmd_gait,
     };
     if (console_cmd_add(&cmd) != ESP_OK) {
