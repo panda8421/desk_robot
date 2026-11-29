@@ -110,9 +110,10 @@ static void services_init(void)
 #endif
 
 #if CONFIG_SVC_FACE_ENABLE
-    /* 表情层：订阅对话状态事件，OLED 渲染呆萌脸 */
-    ESP_ERROR_CHECK(svc_face_init());
-    ESP_ERROR_CHECK(svc_face_start());
+    /* 表情层：订阅对话状态事件，OLED 渲染呆萌脸；无屏时降级跳过，不影响其他服务 */
+    if (svc_face_init() == ESP_OK) {
+        ESP_ERROR_CHECK(svc_face_start());
+    }
 #endif
 
 #if CONFIG_SVC_WIFI_ENABLE

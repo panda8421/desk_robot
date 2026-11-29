@@ -75,8 +75,8 @@ static const char *TAG = "svc_gait";
 #define JOY_LOW   0
 
 /* ---- GoBLE 服务/特征值（模块 AT 配置，见 ble.ino） ---- */
-static const ble_uuid16_t UUID_SVC_GOBLE = BLE_UUID16_INIT(0xDFB0);
-static const ble_uuid16_t UUID_CHR_GOBLE = BLE_UUID16_INIT(0xDFB1);
+static const ble_uuid16_t UUID_SVC_GOBLE = BLE_UUID16_INIT(0xFFE0);
+static const ble_uuid16_t UUID_CHR_GOBLE = BLE_UUID16_INIT(0xFFE1);
 
 /* ---- 连接参数：30~45ms 连接间隔，兼顾指令延迟与共存带宽 ---- */
 static const struct ble_gap_conn_params s_conn_params = {
@@ -116,6 +116,9 @@ static int gait_disc_svc_cb(uint16_t conn_handle,
 static int gait_disc_chr_cb(uint16_t conn_handle,
                             const struct ble_gatt_error *error,
                             const struct ble_gatt_chr *chr, void *arg);
+static uint16_t s_dump_wr_handle;           /* 兜底：首个可写特征值句柄 */
+static uint16_t s_goble_start;
+static uint16_t s_goble_end;
 
 /* ---- GoBLE 组包 ---- */
 
@@ -255,11 +258,11 @@ static int gait_gap_event(struct ble_gap_event *event, void *arg)
         if (event->connect.status == 0) {
             s_ctx.conn_handle = event->connect.conn_handle;
             s_ctx.ble_ready = false;
-            ESP_LOGI(TAG, "connected, discovering service 0xDFB0...");
-            /* 服务发现：定位 GoBLE 服务句柄区间 */
-            ble_gattc_disc_svc_by_uuid(s_ctx.conn_handle,
-                                       &UUID_SVC_GOBLE.u,
-                                       gait_disc_svc_cb, NULL);
+            s_dump_wr_handle = 0;
+            s_goble_start = 0;
+            s_goble_end = 0;
+            ESP_LOGI(TAG, "connected, discovering services...");
+            ble_gattc_disc_all_svcs(s_ctx.conn_handle, gait_disc_svc_cb, NULL);
         } else {
             ESP_LOGW(TAG, "connect failed rc=%d, rescan", event->connect.status);
             s_ctx.conn_handle = -1;
@@ -283,42 +286,41 @@ static int gait_gap_event(struct ble_gap_event *event, void *arg)
     }
 }
 
-/* ---- BLE：服务发现回调 ---- */
-static int gait_disc_svc_cb(uint16_t conn_handle,
-                            const struct ble_gatt_error *error,
-                            const struct ble_gatt_svc *service, void *arg)
-{
-    (void)arg;
-    if (error->status != 0) {
-        ESP_LOGW(TAG, "svc discovery failed rc=%d", error->status);
-        ble_gap_terminate(conn_handle, BLE_ERR_REM_USER_CONN_TERM);
-        return 0;
-    }
-    /* 找到 GoBLE 服务，继续发现其特征值 */
-    ble_gattc_disc_all_chrs(conn_handle, service->start_handle,
-                            service->end_handle, gait_disc_chr_cb, NULL);
-    return 0;
-}
+/* ---- BLE：GATT 发现（串行：先枚举服务，再枚举特征值） ---- */
 
-/* ---- BLE：特征值发现回调 ---- */
 static int gait_disc_chr_cb(uint16_t conn_handle,
                             const struct ble_gatt_error *error,
                             const struct ble_gatt_chr *chr, void *arg)
 {
     (void)arg;
-    if (error->status != 0) {
-        ESP_LOGW(TAG, "chr discovery failed rc=%d", error->status);
+    char uuid[BLE_UUID_STR_LEN];
+
+    /* EDONE / chr==NULL 表示发现流程正常结束，不是错误 */
+    if (error->status == BLE_HS_EDONE || chr == NULL) {
+        if (s_ctx.ble_ready) {
+            ESP_LOGI(TAG, "discovery done, val_handle=%u", s_ctx.val_handle);
+            return 0;
+        }
+        if (s_dump_wr_handle != 0) {
+            s_ctx.val_handle = s_dump_wr_handle;
+            s_ctx.ble_ready = true;
+            ESP_LOGI(TAG, "fallback link ready! first writable chr, val_handle=%u",
+                     s_dump_wr_handle);
+            return 0;
+        }
+        ESP_LOGW(TAG, "no writable characteristic, reconnect");
         ble_gap_terminate(conn_handle, BLE_ERR_REM_USER_CONN_TERM);
         return 0;
     }
-    if (chr == NULL) {
-        /* 发现结束：若始终没找到 0xDFB1 则断开重连 */
-        if (!s_ctx.ble_ready) {
-            ESP_LOGW(TAG, "chr 0xDFB1 not found, reconnect");
-            ble_gap_terminate(conn_handle, BLE_ERR_REM_USER_CONN_TERM);
-        }
+    if (error->status != 0) {
+        ESP_LOGW(TAG, "chr discovery failed rc=%d", error->status);
         return 0;
     }
+
+    ble_uuid_to_str(&chr->uuid.u, uuid);
+    ESP_LOGI(TAG, "chr: %s val_handle=%u props=0x%02X",
+             uuid, chr->val_handle, chr->properties);
+
     if (ble_uuid_cmp(&chr->uuid.u, &UUID_CHR_GOBLE.u) == 0) {
         s_ctx.val_handle = chr->val_handle;
         s_ctx.ble_ready = true;
@@ -326,6 +328,46 @@ static int gait_disc_chr_cb(uint16_t conn_handle,
                  s_ctx.peer_addr.val[5], s_ctx.peer_addr.val[4], s_ctx.peer_addr.val[3],
                  s_ctx.peer_addr.val[2], s_ctx.peer_addr.val[1], s_ctx.peer_addr.val[0],
                  s_ctx.val_handle);
+    } else if (s_dump_wr_handle == 0 &&
+               (chr->properties & (BLE_GATT_CHR_PROP_WRITE | BLE_GATT_CHR_PROP_WRITE_NO_RSP))) {
+        s_dump_wr_handle = chr->val_handle;     /* 兜底候选 */
+    }
+    return 0;
+}
+
+static int gait_disc_svc_cb(uint16_t conn_handle,
+                            const struct ble_gatt_error *error,
+                            const struct ble_gatt_svc *service, void *arg)
+{
+    (void)arg;
+    char uuid[BLE_UUID_STR_LEN];
+
+    if (error->status == BLE_HS_EDONE || service == NULL) {
+        /* 服务枚举结束：优先只扫目标服务区间，没找到就扫全表 */
+        if (s_goble_end != 0) {
+            ESP_LOGI(TAG, "svc 0x%04X found, discovering chars 0x%04X-0x%04X",
+                     (unsigned)UUID_SVC_GOBLE.value, s_goble_start, s_goble_end);
+            ble_gattc_disc_all_chrs(conn_handle, s_goble_start, s_goble_end,
+                                    gait_disc_chr_cb, NULL);
+        } else {
+            ESP_LOGW(TAG, "svc 0x%04X not found, scanning full GATT table",
+                     (unsigned)UUID_SVC_GOBLE.value);
+            ble_gattc_disc_all_chrs(conn_handle, 1, 0xffff, gait_disc_chr_cb, NULL);
+        }
+        return 0;
+    }
+    if (error->status != 0) {
+        ESP_LOGW(TAG, "svc discovery failed rc=%d", error->status);
+        return 0;
+    }
+
+    ble_uuid_to_str(&service->uuid.u, uuid);
+    ESP_LOGI(TAG, "svc: %s handles=0x%04X-0x%04X",
+             uuid, service->start_handle, service->end_handle);
+
+    if (ble_uuid_cmp(&service->uuid.u, &UUID_SVC_GOBLE.u) == 0) {
+        s_goble_start = service->start_handle;
+        s_goble_end = service->end_handle;
     }
     return 0;
 }
@@ -389,6 +431,8 @@ esp_err_t svc_gait_init(void)
 
     /* NimBLE 初始化（Controller + Host） */
     ESP_RETURN_ON_ERROR(nimble_port_init(), TAG, "nimble_port_init failed");
+    /* 周期性透传会让 NimBLE 的 INFO 日志刷屏，压到 WARN */
+    esp_log_level_set("NimBLE", ESP_LOG_WARN);
     ble_hs_cfg.sync_cb  = gait_on_stack_sync;
     ble_hs_cfg.reset_cb = gait_on_stack_reset;
     ble_svc_gap_device_name_set("desk-robot");

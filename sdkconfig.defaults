@@ -35,3 +35,6 @@ CONFIG_BT_NIMBLE_NVS_PERSIST=y
 
 # BLE 与 WiFi 共存（共享 2.4G 射频，软件仲裁）
 CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y
+
+# 六足板 GoBLE 透传模块的广播名（svc_gait 按名字匹配连接）
+CONFIG_SVC_GAIT_BLE_NAME="HuaRobot"
