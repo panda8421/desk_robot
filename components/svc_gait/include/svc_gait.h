@@ -58,6 +58,11 @@ void svc_gait_register_console_cmds(void);
 /* ---- 业务 API ---- */
 
 /**
+ * @brief  查询 BLE 链路是否已就绪（已连接且特征值已定位，可发包）
+ */
+bool svc_gait_ble_ready(void);
+
+/**
  * @brief  设置当前运动指令（异步，下一发包周期生效）
  * @param  motion  目标运动
  * @return ESP_OK / ESP_ERR_INVALID_STATE（未初始化）

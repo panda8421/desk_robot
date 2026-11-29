@@ -16,6 +16,7 @@
 #include "svc_pan_tilt.h"
 #include "svc_wifi.h"
 #include "svc_gait.h"
+#include "svc_command.h"
 #include "svc_status.h"
 #include "svc_audio.h"
 #include "svc_ai_chat.h"
@@ -134,6 +135,11 @@ static void services_init(void)
     ESP_ERROR_CHECK(svc_gait_init());
     ESP_ERROR_CHECK(svc_gait_start());
 #endif
+#if CONFIG_SVC_COMMAND_ENABLE
+    /* 指令层：本地解析"向前走两步"等文本，命中后驱动步态，未命中交云端 */
+    ESP_ERROR_CHECK(svc_command_init());
+    ESP_ERROR_CHECK(svc_command_start());
+#endif
 }
 
 /**
@@ -172,6 +178,9 @@ static void console_cmds_register(void)
 #endif
 #if CONFIG_SVC_GAIT_ENABLE
     svc_gait_register_console_cmds();
+#endif
+#if CONFIG_SVC_COMMAND_ENABLE
+    svc_command_register_console_cmds();
 #endif
     evt_log_register_console_cmds();
     diag_register_console_cmds();

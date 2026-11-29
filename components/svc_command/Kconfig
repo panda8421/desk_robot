@@ -1,0 +1,33 @@
+menu "Command Service Configuration"
+
+    config SVC_COMMAND_ENABLE
+        bool "Enable local voice command (direction + steps) service"
+        default y
+        depends on SVC_GAIT_ENABLE
+        help
+            Parse ASR text locally (e.g. "向前走两步", "停") and drive
+            svc_gait directly, bypassing the cloud LLM. Unmatched text
+            still goes through the normal chat pipeline.
+
+    config SVC_COMMAND_STEP_MS
+        int "Duration of one walking step (ms)"
+        default 400
+        range 100 5000
+        depends on SVC_COMMAND_ENABLE
+        help
+            The BLE joystick protocol has no step count, so "N steps" is
+            executed as N * step_ms of continuous walking. Tune on site
+            with the console command "cmd stepms <ms>".
+
+    config SVC_COMMAND_MAX_STEPS
+        int "Max steps per command"
+        default 20
+        range 1 100
+        depends on SVC_COMMAND_ENABLE
+
+    config SVC_COMMAND_MAX_MS
+        int "Max duration per command (ms)"
+        default 10000
+        depends on SVC_COMMAND_ENABLE
+
+endmenu

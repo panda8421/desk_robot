@@ -19,6 +19,7 @@
 #include "app_types.h"
 #include "svc_audio.h"
 #include "svc_ai_chat.h"
+#include "svc_command.h"
 #include "svc_status.h"
 #include "svc_wifi.h"
 
@@ -247,6 +248,20 @@ static void on_chat(int32_t id, void *data)
             break;
         }
         s_ctx.asr_empty_cnt = 0;
+        /* 本地动作指令优先：命中直接执行，不请求云端；未命中才走 LLM */
+        if (svc_command_handle_text(text->text)) {
+            ESP_LOGI(TAG, "local command: %s", text->text);
+            esp_timer_stop(s_ctx.timeout_timer);
+#if CONFIG_CHAT_CONTINUOUS
+            /* 连续模式：执行完立即重新监听，方便紧接着说"停" */
+            set_state(CHAT_STATE_LISTENING);
+            arm_timeout(LISTEN_TIMEOUT_MS);
+            esp_timer_start_once(s_ctx.rec_delay_timer, REC_DELAY_MS * 1000);
+#else
+            set_state(CHAT_STATE_STANDBY);
+#endif
+            break;
+        }
         svc_ai_chat_ask(text->text);
         arm_timeout(THINK_TIMEOUT_MS);
         set_state(CHAT_STATE_THINKING);

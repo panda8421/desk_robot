@@ -474,6 +474,11 @@ esp_err_t svc_gait_deinit(void)
 }
 
 /* ---- 业务 API ---- */
+bool svc_gait_ble_ready(void)
+{
+    return s_ctx.initialized && s_ctx.ble_ready;
+}
+
 esp_err_t svc_gait_set_motion(svc_gait_motion_t motion)
 {
     ESP_RETURN_ON_FALSE(s_ctx.initialized, ESP_ERR_INVALID_STATE, TAG, "not initialized");
