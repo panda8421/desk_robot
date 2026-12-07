@@ -213,12 +213,12 @@ static bool adv_match(const struct ble_gap_disc_desc *desc)
         return false;
     }
 
-    /* 广播名（调试时能看到周围所有 BLE 设备名，方便核对） */
+    /* 广播名（默认 DEBUG 级别避免刷屏；需要看周围设备时调高日志级别） */
     if (fields.name_len > 0) {
         char name[32] = {0};
         size_t n = (fields.name_len < sizeof(name) - 1) ? fields.name_len : sizeof(name) - 1;
         memcpy(name, fields.name, n);
-        ESP_LOGI(TAG, "adv: name=\"%s\" rssi=%d", name, desc->rssi);
+        ESP_LOGD(TAG, "adv: name=\"%s\" rssi=%d", name, desc->rssi);
         const char *want = CONFIG_SVC_GAIT_BLE_NAME;
         if (want[0] != '\0') {
             return (strcmp(name, want) == 0);

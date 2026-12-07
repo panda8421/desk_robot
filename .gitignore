@@ -1,14 +1,17 @@
 # ===== ESP-IDF 构建产物 =====
 build/
 
-# ===== 生成的 sdkconfig（由 sdkconfig.defaults 重新生成，不入库） =====
-sdkconfig
+# ===== 生成的 sdkconfig（本项目决定：sdkconfig 直接入库保证跨机器一致；
+#        注意其中含 WiFi 密码明文，仓库须保持私有。仅忽略备份文件） =====
 sdkconfig.old
 sdkconfig.ci
 
 # ===== 组件管理器自动拉取的依赖（不入库） =====
 managed_components/
 dependencies.lock
+
+# ===== 本机环境脚本（含个人绝对路径，不入库） =====
+env55.sh
 
 # ===== 开源参考项目（仅本地借鉴用，不入库） =====
 # 用法：git clone <开源项目> reference/<项目名>

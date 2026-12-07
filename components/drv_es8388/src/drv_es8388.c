@@ -24,7 +24,7 @@ static const char *TAG = "drv_es8388";
 #define I2C_TIMEOUT_MS          100
 
 /* 默认输出音量（百分比 0~100，100 = 数字音量 0dB 无衰减） */
-#define DRV_ES8388_DEFAULT_VOLUME_PCT   100
+#define DRV_ES8388_DEFAULT_VOLUME_PCT   10
 
 /* ============== ES8388 寄存器地址（ESP-ADF 映射） ============== */
 #define ES8388_CONTROL1         0x00    /* Enref/播放&录音模式 */

@@ -38,3 +38,9 @@ CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y
 
 # 六足板 GoBLE 透传模块的广播名（svc_gait 按名字匹配连接）
 CONFIG_SVC_GAIT_BLE_NAME="HuaRobot"
+
+# AI 云服务模型（DashScope 免费额度会过期，过期后在此换有额度的型号）
+CONFIG_SVC_AI_CHAT_LLM_MODEL="qwen4-max"
+CONFIG_SVC_AI_CHAT_ASR_MODEL="qwen-audio-3.1-asr-flash"
+CONFIG_SVC_AI_CHAT_TTS_MODEL="qwen-audio-3.1-tts-flash"
+CONFIG_SVC_AI_CHAT_TTS_VOICE="qiaoxiaojiao_v3.1"
