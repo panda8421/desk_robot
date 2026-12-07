@@ -17,6 +17,7 @@
 
 #include "console_cmd.h"
 #include "svc_gait.h"
+#include "svc_audio.h"
 
 static const char *TAG = "svc_cmd";
 
@@ -78,25 +79,70 @@ static int parse_count(const char *text, int def)
     return def;
 }
 
-/* 方向识别：先长词/易混词，再单字兜底 */
+/* 方向识别：先长词/易混词，再单字兜底。
+ * 注意"走开/滚开"必须在前进块的"走"之前判定（backward 块在前保证顺序） */
 static bool parse_motion(const char *text, svc_gait_motion_t *out)
 {
     if (has(text, "后退") || has(text, "往后") || has(text, "向后") ||
-        has(text, "退后") || has(text, "后面")) {
+        has(text, "退后") || has(text, "后面") ||
+        has(text, "走开") || has(text, "滚开") || has(text, "倒退")) {
         *out = SVC_GAIT_MOTION_BACKWARD;
         return true;
     }
-    if (has(text, "左转") || has(text, "往左") || has(text, "向左") || has(text, "左")) {
+    if (has(text, "左转") || has(text, "往左") || has(text, "向左") || has(text, "左") ||
+        has(text, "左拐")) {
         *out = SVC_GAIT_MOTION_TURN_LEFT;
         return true;
     }
-    if (has(text, "右转") || has(text, "往右") || has(text, "向右") || has(text, "右")) {
+    if (has(text, "右转") || has(text, "往右") || has(text, "向右") || has(text, "右") ||
+        has(text, "右拐")) {
         *out = SVC_GAIT_MOTION_TURN_RIGHT;
         return true;
     }
     if (has(text, "前进") || has(text, "往前") || has(text, "向前") ||
-        has(text, "前走") || has(text, "走")) {
+        has(text, "前走") || has(text, "走") ||
+        has(text, "跑") || has(text, "过来") || has(text, "回来")) {
         *out = SVC_GAIT_MOTION_FORWARD;
+        return true;
+    }
+    return false;
+}
+
+/* 模式类指令：跳舞 / 走路模式 / 换步法（ATmega 侧模式切换，非时长型动作） */
+static bool parse_mode(const char *text)
+{
+    if (has(text, "跳舞") || has(text, "跳个舞") || has(text, "跳支舞") ||
+        has(text, "扭一扭") || has(text, "扭一个") || has(text, "舞蹈")) {
+        if (!svc_gait_ble_ready()) {
+            ESP_LOGW(TAG, "BLE link not ready, dance ignored");
+            return true;                        /* 语义已理解，只是链路不通 */
+        }
+        svc_gait_enter_dance();
+        ESP_LOGI(TAG, "dance mode");
+        svc_audio_play_tone(SVC_TONE_OK);
+        return true;
+    }
+    if (has(text, "走路模式") || has(text, "正常模式") || has(text, "不跳了")) {
+        if (!svc_gait_ble_ready()) {
+            ESP_LOGW(TAG, "BLE link not ready, walk mode ignored");
+            return true;
+        }
+        svc_gait_enter_walk();
+        ESP_LOGI(TAG, "walk mode");
+        svc_audio_play_tone(SVC_TONE_OK);
+        return true;
+    }
+    if (has(text, "换步态") || has(text, "换步法") || has(text, "换个步法") ||
+        has(text, "换个走法")) {
+        if (!svc_gait_ble_ready()) {
+            ESP_LOGW(TAG, "BLE link not ready, submode ignored");
+            return true;
+        }
+        static uint8_t submode = 0;             /* 循环 1~4 */
+        submode = (uint8_t)(submode % 4 + 1);
+        svc_gait_set_submode(submode);
+        ESP_LOGI(TAG, "submode -> %u", submode);
+        svc_audio_play_tone(SVC_TONE_OK);
         return true;
     }
     return false;
@@ -131,6 +177,8 @@ static void execute(svc_gait_motion_t motion, uint32_t duration_ms)
     svc_gait_set_motion(motion);
     esp_timer_start_once(s_ctx.timer, (uint64_t)duration_ms * 1000);
     ESP_LOGI(TAG, "%s, %u ms", motion_name(motion), (unsigned)duration_ms);
+    /* 执行确认音：让用户立刻感知"它听懂了"（音频服务关闭时为空实现） */
+    svc_audio_play_tone(SVC_TONE_OK);
 }
 
 /* ---- 生命周期 ---- */
@@ -178,10 +226,16 @@ bool svc_command_handle_text(const char *text)
         return false;
     }
 
-    /* 停止类指令最高优先级 */
-    if (has(text, "停") || has(text, "别动") || has(text, "站住") || has(text, "不要动")) {
+    /* 停止类指令最高优先级（含否定句防误判："别过来"不能被"过来"带成前进） */
+    if (has(text, "停") || has(text, "别动") || has(text, "站住") || has(text, "不要动") ||
+        has(text, "别走") || has(text, "别跑") || has(text, "别过来")) {
         ESP_LOGI(TAG, "stop command");
         svc_command_stop();
+        return true;
+    }
+
+    /* 模式类：跳舞/走路模式/换步法 */
+    if (parse_mode(text)) {
         return true;
     }
 
@@ -229,8 +283,9 @@ static const struct {
 static int cmd_handler(int argc, char **argv)
 {
     if (argc < 2) {
-        printf("usage: cmd <中文指令> | cmd fwd|back|left|right [steps] | cmd stop | "
-               "cmd stepms [ms] | cmd status\n");
+        printf("usage: cmd <指令> | cmd fwd|back|left|right [steps] | cmd stop | "
+               "cmd stepms [ms] | cmd status\n"
+               "supported: 走两步/跑三秒/后退/左转/停/别跑/跳个舞/走路模式/换步法/过来/走开...\n");
         return 1;
     }
 
