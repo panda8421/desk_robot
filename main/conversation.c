@@ -11,12 +11,16 @@
  */
 #include "conversation.h"
 
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "esp_log.h"
 #include "esp_event.h"
 #include "esp_timer.h"
+#include "esp_console.h"
 #include "app_events.h"
 #include "app_types.h"
+#include "console_cmd.h"
 #include "svc_audio.h"
 #include "svc_ai_chat.h"
 #include "svc_command.h"
@@ -353,6 +357,42 @@ static void event_dispatch(void *arg, esp_event_base_t base, int32_t id, void *d
 
 /* ============== 公开 API ============== */
 
+/* ---- 调试：模拟 ASR 结果注入（跳过录音/识别，走与真实语音相同的分流逻辑） ---- */
+static int cmd_sim(int argc, char **argv)
+{
+    if (argc < 2) {
+        printf("usage: sim <asr text>\n"
+               "  e.g. sim nihao        -> LLM path\n"
+               "       sim <中文指令>   -> local motion (needs UTF-8 terminal)\n");
+        return 1;
+    }
+    size_t len = 1;
+    for (int i = 1; i < argc; i++) {
+        len += strlen(argv[i]) + 1;
+    }
+    char *text = malloc(len);
+    if (text == NULL) {
+        printf("oom\n");
+        return 1;
+    }
+    text[0] = '\0';
+    for (int i = 1; i < argc; i++) {
+        strcat(text, argv[i]);
+        if (i < argc - 1) {
+            strcat(text, " ");
+        }
+    }
+    ESP_LOGI(TAG, "sim asr text: \"%s\"", text);
+    /* 与 CHAT_ASR_RESULT 处理相同的分流：本地动作指令优先，未命中走 LLM */
+    if (svc_command_handle_text(text)) {
+        ESP_LOGI(TAG, "local command: %s", text);
+    } else {
+        svc_ai_chat_ask(text);
+    }
+    free(text);
+    return 0;
+}
+
 void conversation_init(void)
 {
     /* 超时定时器 */
@@ -378,6 +418,14 @@ void conversation_init(void)
                                                         event_dispatch, NULL, NULL));
     ESP_ERROR_CHECK(esp_event_handler_instance_register(APP_WIFI_EVENT, ESP_EVENT_ANY_ID,
                                                         event_dispatch, NULL, NULL));
+
+    /* 注册 ASR 注入调试命令（命令行验证语音分流链路） */
+    const esp_console_cmd_t sim_cmd = {
+        .command = "sim",
+        .help    = "Simulate ASR text: sim <text> (local motion cmd first, else LLM)",
+        .func    = cmd_sim,
+    };
+    ESP_ERROR_CHECK(console_cmd_add(&sim_cmd));
 
     s_ctx.state = CHAT_STATE_NET_WAIT;
     ESP_LOGI(TAG, "conversation state machine ready");

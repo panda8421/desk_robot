@@ -215,11 +215,47 @@ bool svc_command_handle_text(const char *text)
 
 /* ---- 控制台 ---- */
 
+/* ASCII 快捷别名（终端打不了中文时用）：cmd fwd|back|left|right [步数] */
+static const struct {
+    const char       *name;
+    svc_gait_motion_t motion;
+} k_motion_alias[] = {
+    { "fwd",   SVC_GAIT_MOTION_FORWARD },
+    { "back",  SVC_GAIT_MOTION_BACKWARD },
+    { "left",  SVC_GAIT_MOTION_TURN_LEFT },
+    { "right", SVC_GAIT_MOTION_TURN_RIGHT },
+};
+
 static int cmd_handler(int argc, char **argv)
 {
     if (argc < 2) {
-        printf("usage: cmd <text> | cmd stepms [ms] | cmd status\n");
+        printf("usage: cmd <中文指令> | cmd fwd|back|left|right [steps] | cmd stop | "
+               "cmd stepms [ms] | cmd status\n");
         return 1;
+    }
+
+    /* ASCII 别名：动作 + 可选步数（默认 1），走与中文指令相同的执行路径 */
+    for (size_t i = 0; i < sizeof(k_motion_alias) / sizeof(k_motion_alias[0]); i++) {
+        if (strcmp(argv[1], k_motion_alias[i].name) == 0) {
+            int steps = (argc >= 3) ? atoi(argv[2]) : 1;
+            if (steps <= 0) {
+                steps = 1;
+            }
+            if (steps > CONFIG_SVC_COMMAND_MAX_STEPS) {
+                steps = CONFIG_SVC_COMMAND_MAX_STEPS;
+            }
+            execute(k_motion_alias[i].motion,
+                    (uint32_t)steps * s_ctx.step_ms);
+            printf("exec: %s x%d (%u ms)\n", k_motion_alias[i].name, steps,
+                   (unsigned)(steps * s_ctx.step_ms));
+            return 0;
+        }
+    }
+
+    if (strcmp(argv[1], "stop") == 0) {
+        svc_command_stop();
+        printf("stopped\n");
+        return 0;
     }
 
     if (strcmp(argv[1], "stepms") == 0) {
@@ -268,7 +304,7 @@ void svc_command_register_console_cmds(void)
 {
     const esp_console_cmd_t cmd = {
         .command = "cmd",
-        .help    = "Local motion command: cmd <text> | cmd stepms [ms] | cmd status",
+        .help    = "Motion command: cmd <中文指令> | cmd fwd|back|left|right [steps] | cmd stop | cmd stepms [ms] | cmd status",
         .func    = cmd_handler,
     };
     if (console_cmd_add(&cmd) != ESP_OK) {

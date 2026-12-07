@@ -1,0 +1,15 @@
+diff --git a/components/console/linenoise/linenoise.c b/components/console/linenoise/linenoise.c
+index 64fcf23a..1878f142 100644
+--- a/components/console/linenoise/linenoise.c
++++ b/components/console/linenoise/linenoise.c
+@@ -1214,7 +1214,9 @@ static int linenoiseDumb(char* buf, size_t buflen, const char* prompt) {
+ static void sanitize(char* src) {
+     char* dst = src;
+     for (int c = *src; c != 0; src++, c = *src) {
+-        if (isprint(c)) {
++        /* Local patch: keep bytes >= 0x80 so UTF-8 text (e.g. Chinese) survives;
++         * stock IDF strips them because isprint() is false for multibyte bytes */
++        if (isprint(c) || (c & 0x80) != 0) {
+             *dst = c;
+             ++dst;
+         }
