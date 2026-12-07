@@ -51,6 +51,12 @@ esp_err_t svc_ai_chat_get_tts_data(const int16_t **pcm, size_t *samples);
 esp_err_t svc_ai_chat_say(const char *text);
 
 /**
+ * @brief  异步合成指定文本：排队到 chat_worker，完成后发布 CHAT_TTS_READY
+ * @note   供事件循环回调使用（如 ASR 空结果重问），不在调用者上下文跑 HTTP/TLS
+ */
+esp_err_t svc_ai_chat_say_async(const char *text);
+
+/**
  * @brief  写入 DashScope API Key（存 NVS，掉电保持）
  */
 esp_err_t svc_ai_chat_set_api_key(const char *key);

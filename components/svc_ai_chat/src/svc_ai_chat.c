@@ -63,6 +63,7 @@ typedef struct {
 typedef enum {
     REQ_ASR,
     REQ_ASK,
+    REQ_SAY,        /* 直接合成指定文本（事件回调里用，避免在 sys_evt 里跑 HTTP/TLS） */
 } req_type_t;
 
 typedef struct {
@@ -799,6 +800,11 @@ static void worker_task(void *arg)
         case REQ_ASK:
             do_llm_and_tts(req.text);
             break;
+        case REQ_SAY:
+            if (do_tts(req.text) == ESP_OK) {
+                esp_event_post(CHAT_EVENT, CHAT_TTS_READY, NULL, 0, 0);
+            }
+            break;
         }
     }
     s_ctx.worker = NULL;
@@ -843,6 +849,24 @@ esp_err_t svc_ai_chat_get_tts_data(const int16_t **pcm, size_t *samples)
     ESP_RETURN_ON_FALSE(pcm != NULL && samples != NULL, ESP_ERR_INVALID_ARG, TAG, "null ptr");
     *pcm = s_ctx.tts_buf;
     *samples = s_ctx.tts_samples;
+    return ESP_OK;
+}
+
+esp_err_t svc_ai_chat_say_async(const char *text)
+{
+    ESP_RETURN_ON_FALSE(s_ctx.initialized && s_ctx.running, ESP_ERR_INVALID_STATE,
+                        TAG, "not running");
+    ESP_RETURN_ON_FALSE(text != NULL && strlen(text) > 0, ESP_ERR_INVALID_ARG, TAG,
+                        "empty text");
+    /* 交给 chat_worker（12KB 栈）做 TTS，避免在事件循环 sys_evt 里跑 HTTP/TLS：
+     * 在 sys_evt 里同步合成会阻塞默认事件循环，HTTP client 自身的事件
+     * 投递不出去（Failed to post http_client event），还会撑爆其小栈 */
+    chat_req_t req = { .type = REQ_SAY };
+    strncpy(req.text, text, sizeof(req.text) - 1);
+    if (xQueueSend(s_ctx.req_queue, &req, 0) != pdTRUE) {
+        post_chat_error(ESP_ERR_INVALID_STATE, 't');
+        return ESP_ERR_INVALID_STATE;
+    }
     return ESP_OK;
 }
 
@@ -1058,6 +1082,10 @@ esp_err_t svc_ai_chat_get_tts_data(const int16_t **pcm, size_t *samples)
     (void)pcm; (void)samples; return ESP_ERR_NOT_SUPPORTED;
 }
 esp_err_t svc_ai_chat_say(const char *text)
+{
+    (void)text; return ESP_ERR_NOT_SUPPORTED;
+}
+esp_err_t svc_ai_chat_say_async(const char *text)
 {
     (void)text; return ESP_ERR_NOT_SUPPORTED;
 }

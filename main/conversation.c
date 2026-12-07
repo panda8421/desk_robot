@@ -137,8 +137,10 @@ static void reprompt_and_relisten(void)
              s_ctx.asr_empty_cnt, ASR_EMPTY_REPROMPT_MAX);
     arm_timeout(THINK_TIMEOUT_MS);
     set_state(CHAT_STATE_THINKING);
-    /* 阻塞约 1~2s 合成提示音，成功后发 CHAT_TTS_READY → 播放 → relisten */
-    svc_ai_chat_say(ASR_REPROMPT_TEXT);
+    /* 异步合成提示音（排队到 chat_worker），成功后发 CHAT_TTS_READY → 播放 → relisten。
+     * 不能在事件循环里同步合成：do_tts 的 HTTP/TLS 会堵住 sys_evt，
+     * 导致 HTTP client 事件投递超时甚至栈溢出 */
+    svc_ai_chat_say_async(ASR_REPROMPT_TEXT);
 }
 
 /* ============== 事件处理 ============== */

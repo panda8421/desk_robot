@@ -3,6 +3,15 @@ CONFIG_IDF_TARGET="esp32s3"
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
 CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
 
+# CPU 240MHz：MultiNet 实时检测要求单 chunk（30ms）内完成，160MHz 下
+# detect 需 30~50ms，audio_rec 会长期占满 CPU0 并饿死 IDLE0 触发 task_wdt
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ=240
+
+# 默认事件循环任务栈：TTS 就绪事件在 sys_evt 里直接播放整段 PCM，
+# 2304 字节会栈溢出重启，这里加到 6KB
+CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=6144
+
 # 分区表（自定义 partitions.csv）
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
@@ -38,6 +47,18 @@ CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y
 
 # 六足板 GoBLE 透传模块的广播名（svc_gait 按名字匹配连接）
 CONFIG_SVC_GAIT_BLE_NAME="HuaRobot"
+
+# 离线唤醒词（喊"泡泡"启动对话）与 VAD 阈值
+# VAD 120 适配轻声：背景噪声 RMS 27~91，轻声说话 170~500
+# 中文 MultiNet 命令词模型：mn6_cn（约 3.7MB，放进 4MB model 分区；mn7 放不下）
+CONFIG_SR_MN_CN_MULTINET6_QUANT=y
+# CONFIG_SR_MN_CN_NONE is not set
+CONFIG_SVC_AUDIO_VAD_THRESHOLD=120
+CONFIG_SVC_WAKEWORD_ENABLE=y
+CONFIG_SVC_WAKEWORD_PHRASE="pao pao"
+CONFIG_SVC_WAKEWORD_THRESHOLD=25
+# CONFIG_SVC_WAKEWORD_STOCK_CMDS is not set
+# CONFIG_SVC_AUDIO_WW_SELFTEST is not set
 
 # AI 云服务模型（DashScope 免费额度会过期，过期后在此换有额度的型号）
 CONFIG_SVC_AI_CHAT_LLM_MODEL="qwen4-max"
