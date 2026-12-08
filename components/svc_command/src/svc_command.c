@@ -18,11 +18,18 @@
 #include "console_cmd.h"
 #include "svc_gait.h"
 #include "svc_audio.h"
+#include "app_events.h"
 
 static const char *TAG = "svc_cmd";
 
 #define TEXT_MAX_LEN        128
 #define DEFAULT_STEP_MS     400
+
+/* 体力值：每次动作增加，随时间衰减，喂给 LLM 上下文支撑"累了"情绪 */
+#define FATIGUE_PER_ACTION      8
+#define FATIGUE_PER_DANCE       20
+#define FATIGUE_MAX             100
+#define FATIGUE_DECAY_MS        10000   /* 每 10s 衰减 1 点 */
 
 typedef struct {
     bool                initialized;
@@ -32,6 +39,10 @@ typedef struct {
     svc_gait_motion_t   motion;
     uint64_t            start_us;
     uint32_t            duration_ms;
+    chat_action_t       cur_action;     /* 当前执行的动作（ACTION_DONE 载荷） */
+    bool                notify_done;    /* 云端下发路径：完成后发布 CHAT_ACTION_DONE */
+    uint32_t            fatigue;        /* 体力消耗值 0~100 */
+    int64_t             fatigue_ts_us;  /* 上次体力结算时刻 */
 } svc_cmd_ctx_t;
 
 static svc_cmd_ctx_t s_ctx;
@@ -156,6 +167,47 @@ static void finish_cb(void *arg)
     svc_gait_set_motion(SVC_GAIT_MOTION_STOP);
     s_ctx.active = false;
     ESP_LOGI(TAG, "done, stopped");
+    if (s_ctx.notify_done) {
+        s_ctx.notify_done = false;
+        esp_event_post(CHAT_EVENT, CHAT_ACTION_DONE, &s_ctx.cur_action,
+                       sizeof(s_ctx.cur_action), 0);
+    }
+}
+
+static bool is_timed_action(chat_action_id_t id)
+{
+    return id == CHAT_ACT_WALK_FORWARD || id == CHAT_ACT_WALK_BACKWARD ||
+           id == CHAT_ACT_TURN_LEFT || id == CHAT_ACT_TURN_RIGHT;
+}
+
+static svc_gait_motion_t action_motion(chat_action_id_t id)
+{
+    switch (id) {
+    case CHAT_ACT_WALK_FORWARD:  return SVC_GAIT_MOTION_FORWARD;
+    case CHAT_ACT_WALK_BACKWARD: return SVC_GAIT_MOTION_BACKWARD;
+    case CHAT_ACT_TURN_LEFT:     return SVC_GAIT_MOTION_TURN_LEFT;
+    case CHAT_ACT_TURN_RIGHT:    return SVC_GAIT_MOTION_TURN_RIGHT;
+    default:                     return SVC_GAIT_MOTION_STOP;
+    }
+}
+
+static void fatigue_settle(void)
+{
+    int64_t now = esp_timer_get_time();
+    if (s_ctx.fatigue_ts_us == 0) {
+        s_ctx.fatigue_ts_us = now;
+        return;
+    }
+    uint64_t elapsed_ms = (uint64_t)(now - s_ctx.fatigue_ts_us) / 1000;
+    uint32_t decay = (uint32_t)(elapsed_ms / FATIGUE_DECAY_MS);
+    s_ctx.fatigue = (s_ctx.fatigue > decay) ? s_ctx.fatigue - decay : 0;
+    s_ctx.fatigue_ts_us = now;
+}
+
+static void fatigue_add(uint32_t v)
+{
+    fatigue_settle();
+    s_ctx.fatigue = (s_ctx.fatigue + v > FATIGUE_MAX) ? FATIGUE_MAX : s_ctx.fatigue + v;
 }
 
 static void execute(svc_gait_motion_t motion, uint32_t duration_ms)
@@ -220,6 +272,89 @@ esp_err_t svc_command_stop(void)
 
 /* ---- 业务 ---- */
 
+bool svc_command_is_stop_text(const char *text)
+{
+    if (text == NULL || text[0] == '\0') {
+        return false;
+    }
+    /* 停止类指令最高优先级（含否定句防误判："别过来"不能被"过来"带成前进） */
+    return has(text, "停") || has(text, "别动") || has(text, "站住") ||
+           has(text, "不要动") || has(text, "别走") || has(text, "别跑") ||
+           has(text, "别过来");
+}
+
+esp_err_t svc_command_execute_action(const chat_action_t *action)
+{
+    if (!s_ctx.initialized || action == NULL || action->id == CHAT_ACT_NONE) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    /* 非计时型：立即生效，无需等完成事件 */
+    if (!is_timed_action(action->id)) {
+        switch (action->id) {
+        case CHAT_ACT_STOP:
+            svc_command_stop();
+            return ESP_OK;
+        case CHAT_ACT_DANCE:
+        case CHAT_ACT_WALK_MODE:
+        case CHAT_ACT_CHANGE_GAIT:
+            if (!svc_gait_ble_ready()) {
+                ESP_LOGW(TAG, "BLE link not ready, action %d ignored", (int)action->id);
+                return ESP_ERR_INVALID_STATE;
+            }
+            if (action->id == CHAT_ACT_DANCE) {
+                svc_gait_enter_dance();
+                fatigue_add(FATIGUE_PER_DANCE);
+            } else if (action->id == CHAT_ACT_WALK_MODE) {
+                svc_gait_enter_walk();
+            } else {
+                static uint8_t submode = 0;
+                submode = (uint8_t)(submode % 4 + 1);
+                svc_gait_set_submode(submode);
+            }
+            ESP_LOGI(TAG, "cloud action %d", (int)action->id);
+            return ESP_OK;
+        default:
+            return ESP_ERR_NOT_SUPPORTED;
+        }
+    }
+
+    /* 计时型：秒数优先于步数，参数本地封顶 */
+    uint32_t duration_ms;
+    if (action->seconds > 0) {
+        duration_ms = (uint32_t)action->seconds * 1000;
+    } else {
+        int steps = (action->steps > 0) ? action->steps : 1;
+        if (steps > CONFIG_SVC_COMMAND_MAX_STEPS) {
+            steps = CONFIG_SVC_COMMAND_MAX_STEPS;
+        }
+        duration_ms = (uint32_t)steps * s_ctx.step_ms;
+    }
+    if (duration_ms > CONFIG_SVC_COMMAND_MAX_MS) {
+        duration_ms = CONFIG_SVC_COMMAND_MAX_MS;
+    }
+    if (duration_ms == 0) {
+        duration_ms = s_ctx.step_ms;
+    }
+
+    s_ctx.cur_action   = *action;
+    s_ctx.notify_done  = true;
+    fatigue_add(FATIGUE_PER_ACTION);
+    execute(action_motion(action->id), duration_ms);
+    return ESP_OK;
+}
+
+bool svc_command_is_busy(void)
+{
+    return s_ctx.active;
+}
+
+uint8_t svc_command_get_fatigue(void)
+{
+    fatigue_settle();
+    return (uint8_t)s_ctx.fatigue;
+}
+
 bool svc_command_handle_text(const char *text)
 {
     if (!s_ctx.initialized || text == NULL || text[0] == '\0') {
@@ -227,8 +362,7 @@ bool svc_command_handle_text(const char *text)
     }
 
     /* 停止类指令最高优先级（含否定句防误判："别过来"不能被"过来"带成前进） */
-    if (has(text, "停") || has(text, "别动") || has(text, "站住") || has(text, "不要动") ||
-        has(text, "别走") || has(text, "别跑") || has(text, "别过来")) {
+    if (svc_command_is_stop_text(text)) {
         ESP_LOGI(TAG, "stop command");
         svc_command_stop();
         return true;

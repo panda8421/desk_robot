@@ -66,6 +66,12 @@ esp_err_t svc_ai_chat_set_api_key(const char *key);
  */
 esp_err_t svc_ai_chat_reset_context(void);
 
+/**
+ * @brief  更新机器人状态提示（如"[机器人状态] 体力:30/100"），拼进每次请求的
+ *         system prompt，为 LLM 情绪表达提供依据；传空串清除
+ */
+esp_err_t svc_ai_chat_set_robot_state(const char *state);
+
 #ifdef __cplusplus
 }
 #endif

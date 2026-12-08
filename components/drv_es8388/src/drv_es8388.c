@@ -26,7 +26,7 @@ static const char *TAG = "drv_es8388";
 /* 默认输出音量（百分比 0~100，100 = 数字音量 0dB 无衰减）
  * 注意寄存器是 dB 线性映射：vol=10 时衰减约 -86dB，等于静音；
  * 之前改成 10 导致"喇叭不说话"，这里回到可听范围 */
-#define DRV_ES8388_DEFAULT_VOLUME_PCT   100
+#define DRV_ES8388_DEFAULT_VOLUME_PCT   50
 
 /* ============== ES8388 寄存器地址（ESP-ADF 映射） ============== */
 #define ES8388_CONTROL1         0x00    /* Enref/播放&录音模式 */

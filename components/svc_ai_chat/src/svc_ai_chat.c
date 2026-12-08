@@ -57,6 +57,9 @@ typedef struct {
     /* TTS 结果 */
     int16_t        *tts_buf;        /* PSRAM，统一 16k/mono/16bit */
     size_t          tts_samples;
+
+    /* 机器人状态提示（体力等，由 App 层更新，拼进 system prompt） */
+    char            robot_state[128];
 } svc_ai_chat_ctx_t;
 
 /* 工作请求 */
@@ -72,6 +75,23 @@ typedef struct {
     size_t           samples;
     char             text[CHAT_TEXT_MAX_LEN];   /* REQ_ASK：用户文本 */
 } chat_req_t;
+
+/* ---- function calling 工具定义（OpenAI 兼容 tools 字段，一次下发） ----
+ * 单工具多动作枚举：减少 token、降低模型选择复杂度；动作名与 chat_action_t 映射 */
+static const char TOOLS_JSON[] =
+    "[{\"type\":\"function\",\"function\":{"
+    "\"name\":\"robot_move\","
+    "\"description\":\"控制桌面六足机器人的身体。当用户要求移动、停止、跳舞、换步法等身体动作时必须调用本工具，并用一句话同时说出你的反应；纯聊天、提问时不要调用。\","
+    "\"parameters\":{"
+    "\"type\":\"object\","
+    "\"properties\":{"
+    "\"action\":{\"type\":\"string\","
+    "\"enum\":[\"forward\",\"backward\",\"left\",\"right\",\"stop\",\"dance\",\"walk_mode\",\"change_gait\"],"
+    "\"description\":\"身体动作：forward前进 backward后退 left左转 right右转 stop停止 dance跳舞 walk_mode恢复走路 change_gait换步法\"},"
+    "\"steps\":{\"type\":\"integer\",\"description\":\"步数1~10（走/转时填写）\"},"
+    "\"seconds\":{\"type\":\"integer\",\"description\":\"持续秒数1~10（按秒走时填写，与steps二选一）\"}"
+    "},"
+    "\"required\":[\"action\"]}}}]";
 
 static svc_ai_chat_ctx_t s_ctx;
 
@@ -594,18 +614,88 @@ static void extract_embedded_tags(char *s)
     *w = '\0';
 }
 
+/* 工具 action 名 → chat_action_t 映射 */
+static bool map_tool_action(const char *s, chat_action_t *act)
+{
+    static const struct {
+        const char      *name;
+        chat_action_id_t id;
+    } k_map[] = {
+        { "forward",     CHAT_ACT_WALK_FORWARD },
+        { "backward",    CHAT_ACT_WALK_BACKWARD },
+        { "left",        CHAT_ACT_TURN_LEFT },
+        { "right",       CHAT_ACT_TURN_RIGHT },
+        { "stop",        CHAT_ACT_STOP },
+        { "dance",       CHAT_ACT_DANCE },
+        { "walk_mode",   CHAT_ACT_WALK_MODE },
+        { "change_gait", CHAT_ACT_CHANGE_GAIT },
+    };
+    for (size_t i = 0; i < sizeof(k_map) / sizeof(k_map[0]); i++) {
+        if (strcmp(s, k_map[i].name) == 0) {
+            act->id = k_map[i].id;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* 解析 tool_calls[0]：命中返回 true 并填充动作参数（动作名之外的字段尽力而为） */
+static bool parse_tool_calls(cJSON *message, chat_action_t *act)
+{
+    memset(act, 0, sizeof(*act));
+    cJSON *tcalls = cJSON_GetObjectItem(message, "tool_calls");
+    if (!cJSON_IsArray(tcalls) || cJSON_GetArraySize(tcalls) == 0) {
+        return false;
+    }
+    cJSON *fn = cJSON_GetObjectItem(cJSON_GetArrayItem(tcalls, 0), "function");
+    const char *args_str = fn ? cJSON_GetStringValue(cJSON_GetObjectItem(fn, "arguments")) : NULL;
+    cJSON *args = (args_str != NULL) ? cJSON_Parse(args_str) : NULL;
+    if (args == NULL) {
+        ESP_LOGW(TAG, "tool call arguments unparsable");
+        return false;
+    }
+    const char *actstr = cJSON_GetStringValue(cJSON_GetObjectItem(args, "action"));
+    bool ok = (actstr != NULL) && map_tool_action(actstr, act);
+    if (ok) {
+        cJSON *steps = cJSON_GetObjectItem(args, "steps");
+        cJSON *seconds = cJSON_GetObjectItem(args, "seconds");
+        if (cJSON_IsNumber(steps)) {
+            act->steps = (int16_t)steps->valuedouble;
+        }
+        if (cJSON_IsNumber(seconds)) {
+            act->seconds = (int16_t)seconds->valuedouble;
+        }
+        ESP_LOGI(TAG, "tool call: action=%s steps=%d seconds=%d",
+                 actstr, (int)act->steps, (int)act->seconds);
+    } else {
+        ESP_LOGW(TAG, "tool call unknown action: %s", actstr ? actstr : "(null)");
+    }
+    cJSON_Delete(args);
+    return ok;
+}
+
 static esp_err_t do_llm_and_tts(const char *user_text)
 {
     /* 记录用户消息 */
     push_history("user", user_text);
 
-    /* 组装 messages（system + 历史） */
+    /* 组装 messages（system + 机器人状态提示 + 历史） */
     cJSON *msgs = cJSON_CreateArray();
-    if (strlen(CONFIG_SVC_AI_CHAT_SYSTEM_PROMPT) > 0) {
-        cJSON *sys = cJSON_CreateObject();
-        cJSON_AddStringToObject(sys, "role", "system");
-        cJSON_AddStringToObject(sys, "content", CONFIG_SVC_AI_CHAT_SYSTEM_PROMPT);
-        cJSON_AddItemToArray(msgs, sys);
+    size_t sys_len = strlen(CONFIG_SVC_AI_CHAT_SYSTEM_PROMPT) + strlen(s_ctx.robot_state) + 16;
+    if (sys_len > 1) {
+        char *sys_text = heap_caps_malloc(sys_len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (sys_text != NULL) {
+            strcpy(sys_text, CONFIG_SVC_AI_CHAT_SYSTEM_PROMPT);
+            if (s_ctx.robot_state[0] != '\0') {
+                strcat(sys_text, "\n");
+                strcat(sys_text, s_ctx.robot_state);
+            }
+            cJSON *sys = cJSON_CreateObject();
+            cJSON_AddStringToObject(sys, "role", "system");
+            cJSON_AddStringToObject(sys, "content", sys_text);
+            cJSON_AddItemToArray(msgs, sys);
+            free(sys_text);
+        }
     }
     for (int i = 0; i < s_ctx.hist_cnt; i++) {
         cJSON *m = cJSON_CreateObject();
@@ -616,6 +706,11 @@ static esp_err_t do_llm_and_tts(const char *user_text)
     cJSON *root = cJSON_CreateObject();
     cJSON_AddStringToObject(root, "model", CONFIG_SVC_AI_CHAT_LLM_MODEL);
     cJSON_AddItemToObject(root, "messages", msgs);
+    /* tools：解析失败的兜底是当普通聊天处理，不影响对话 */
+    cJSON *tools = cJSON_Parse(TOOLS_JSON);
+    if (tools != NULL) {
+        cJSON_AddItemToObject(root, "tools", tools);
+    }
 
     char *body = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
@@ -644,24 +739,59 @@ static esp_err_t do_llm_and_tts(const char *user_text)
         goto cleanup_resp;
     }
     cJSON *choice0 = cJSON_GetArrayItem(cJSON_GetObjectItem(jresp, "choices"), 0);
-    const char *reply = cJSON_GetStringValue(cJSON_GetObjectItem(
-        cJSON_GetObjectItem(choice0, "message"), "content"));
-    if (reply == NULL || strlen(reply) == 0) {
-        ESP_LOGE(TAG, "llm resp missing content (len=%u): %.*s",
-                 (unsigned)resp_len, (int)(resp_len > 512 ? 512 : resp_len), (const char *)resp);
-        ret = ESP_ERR_INVALID_RESPONSE;
-        cJSON_Delete(jresp);
-        goto cleanup_resp;
+    cJSON *message = choice0 ? cJSON_GetObjectItem(choice0, "message") : NULL;
+    const char *reply = message ? cJSON_GetStringValue(cJSON_GetObjectItem(message, "content")) : NULL;
+
+    /* function calling：命中则下发动作事件；台词可与动作同时播报（边说边动） */
+    chat_action_t action;
+    bool has_action = (message != NULL) && parse_tool_calls(message, &action);
+    if (has_action) {
+        esp_event_post(CHAT_EVENT, CHAT_ACTION, &action, sizeof(action), 0);
+    }
+
+    if ((reply == NULL || strlen(reply) == 0)) {
+        if (has_action) {
+            /* 模型只发工具没说话：本地兜底一句短口语，保证"边说边动"的体验 */
+            reply = "好嘞！";
+        } else {
+            ESP_LOGE(TAG, "llm resp missing content (len=%u): %.*s",
+                     (unsigned)resp_len, (int)(resp_len > 512 ? 512 : resp_len), (const char *)resp);
+            ret = ESP_ERR_INVALID_RESPONSE;
+            cJSON_Delete(jresp);
+            goto cleanup_resp;
+        }
     }
     ESP_LOGI(TAG, "llm reply: %s", reply);
 
     /* 清洗 emoji（reply 指向 cJSON 内部，需副本）；清洗后用于回话、历史与 TTS */
     size_t reply_len = strlen(reply);
-    cleaned = heap_caps_malloc(reply_len + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    cleaned = heap_caps_malloc(reply_len + 48, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (cleaned != NULL) {
         memcpy(cleaned, reply, reply_len + 1);
         strip_emoji(cleaned);
         extract_embedded_tags(cleaned);     /* 嵌入标记 → 动作/情绪事件，从文本剔除 */
+        /* 动作执行结果并入历史（紧凑文本方案）：LLM 下轮能看到"刚才做了什么"，
+         * "又让我走"的情绪记忆由此生效；仅入历史，不进 TTS */
+        if (has_action) {
+            static const char *k_act_note[] = {
+                [CHAT_ACT_NONE] = "", [CHAT_ACT_WALK_FORWARD] = "前进",
+                [CHAT_ACT_WALK_BACKWARD] = "后退", [CHAT_ACT_TURN_LEFT] = "左转",
+                [CHAT_ACT_TURN_RIGHT] = "右转", [CHAT_ACT_STOP] = "停止",
+                [CHAT_ACT_DANCE] = "跳舞", [CHAT_ACT_WALK_MODE] = "恢复走路",
+                [CHAT_ACT_CHANGE_GAIT] = "换步法",
+            };
+            const char *note = k_act_note[action.id];
+            if (note[0] != '\0') {
+                char tail[64];
+                if (action.seconds > 0) {
+                    snprintf(tail, sizeof(tail), "（身体已执行:%s%d秒）", note, action.seconds);
+                } else {
+                    snprintf(tail, sizeof(tail), "（身体已执行:%s%d步）",
+                             note, action.steps > 0 ? action.steps : 1);
+                }
+                strcat(cleaned, tail);
+            }
+        }
         reply = cleaned;
     }
 
@@ -909,6 +1039,17 @@ esp_err_t svc_ai_chat_reset_context(void)
     return ESP_OK;
 }
 
+esp_err_t svc_ai_chat_set_robot_state(const char *state)
+{
+    if (state == NULL || state[0] == '\0') {
+        s_ctx.robot_state[0] = '\0';
+        return ESP_OK;
+    }
+    strncpy(s_ctx.robot_state, state, sizeof(s_ctx.robot_state) - 1);
+    s_ctx.robot_state[sizeof(s_ctx.robot_state) - 1] = '\0';
+    return ESP_OK;
+}
+
 /* ============== 生命周期 ============== */
 
 esp_err_t svc_ai_chat_init(void)
@@ -1091,5 +1232,6 @@ esp_err_t svc_ai_chat_say_async(const char *text)
 }
 esp_err_t svc_ai_chat_set_api_key(const char *key)  { (void)key; return ESP_ERR_NOT_SUPPORTED; }
 esp_err_t svc_ai_chat_reset_context(void)           { return ESP_OK; }
+esp_err_t svc_ai_chat_set_robot_state(const char *s){ (void)s; return ESP_OK; }
 
 #endif /* CONFIG_SVC_AI_CHAT_ENABLE */

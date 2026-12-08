@@ -100,6 +100,14 @@ typedef enum {
 
     /* arg: int32_t*（emotion_id_t 值拷贝） —— LLM/控制台情绪标记 → svc_face/svc_behavior */
     CHAT_EMOTION,
+
+    /* arg: chat_action_t*（值传递） —— LLM function calling 下发的动作，
+     * svc_ai_chat 解析 tool_calls 后发布，由对话状态机转交 svc_command 执行 */
+    CHAT_ACTION,
+
+    /* arg: chat_action_t*（值传递） —— 动作执行完成（计时型动作走完/停止后发布，
+     * 由 svc_command 发布，对话状态机据此播完成反馈语） */
+    CHAT_ACTION_DONE,
 } chat_event_id_t;
 
 /* ============== GESTURE_EVENT（动作指令 → svc_behavior） ============== */

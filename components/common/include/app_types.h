@@ -61,8 +61,28 @@ typedef enum {
     CHAT_STATE_RECOGNIZING,     /* ASR 识别中 */
     CHAT_STATE_THINKING,        /* LLM+TTS 生成中 */
     CHAT_STATE_SPEAKING,        /* 播放回复中 */
+    CHAT_STATE_EXECUTING,       /* 执行云端下发的动作中（等 CHAT_ACTION_DONE） */
     CHAT_STATE_ERROR,           /* 错误态 */
 } chat_state_t;
+
+/* ---- 云端下发的动作（CHAT_ACTION 事件载荷 / svc_command 执行单元） ---- */
+typedef enum {
+    CHAT_ACT_NONE = 0,
+    CHAT_ACT_WALK_FORWARD,      /* 前进 */
+    CHAT_ACT_WALK_BACKWARD,     /* 后退 */
+    CHAT_ACT_TURN_LEFT,         /* 左转 */
+    CHAT_ACT_TURN_RIGHT,        /* 右转 */
+    CHAT_ACT_STOP,              /* 立即停止 */
+    CHAT_ACT_DANCE,             /* 跳舞模式 */
+    CHAT_ACT_WALK_MODE,         /* 恢复走路模式 */
+    CHAT_ACT_CHANGE_GAIT,       /* 换步法 */
+} chat_action_id_t;
+
+typedef struct {
+    chat_action_id_t id;
+    int16_t steps;              /* 步数（seconds <= 0 时按 steps 计算） */
+    int16_t seconds;            /* 持续秒数（> 0 时优先于 steps） */
+} chat_action_t;
 
 #ifdef __cplusplus
 }

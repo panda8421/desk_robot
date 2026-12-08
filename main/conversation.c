@@ -2,12 +2,16 @@
  * @file    conversation.c
  * @brief   对话状态机实现（纯事件驱动，esp_event handler 内做状态转移）
  *
- * 状态流（P1）：
- *   BOOT → NET_WAIT → (WiFi) → STANDBY → (KEY0) → LISTENING
+ * 状态流（P2）：
+ *   BOOT → NET_WAIT → (WiFi) → STANDBY → (KEY0/唤醒词) → LISTENING
  *        → (VAD断句) → RECOGNIZING → (ASR结果) → THINKING
- *        → (TTS就绪) → SPEAKING → (播放完成) → STANDBY
+ *        → (LLM function calling) → 台词 TTS 播放与动作执行并行
+ *        → (播放完且动作未完) → EXECUTING → (动作完成) → 完成短语 → SPEAKING
+ *        → (播放完成) → STANDBY
  * 连续模式（CONFIG_CHAT_CONTINUOUS，默认开）：
  *   SPEAKING → (播放完成) → LISTENING（免按键连续对话，静音超时回 STANDBY）
+ * 本地反射层：
+ *   停止类安全词不过云端；断网时整条本地指令解析兜底
  */
 #include "conversation.h"
 
@@ -32,8 +36,22 @@ static const char *TAG = "conversation";
 /* ---- 超时参数 ---- */
 #define LISTEN_TIMEOUT_MS       15000   /* LISTENING 无语音超时 */
 #define THINK_TIMEOUT_MS        30000   /* RECOGNIZING/THINKING 云端超时 */
+#define EXEC_TIMEOUT_MS         30000   /* EXECUTING 动作执行兜底超时 */
 #define ASR_EMPTY_REPROMPT_MAX  2       /* 连续 ASR 空结果上限，超过则回待机 */
-static const char ASR_REPROMPT_TEXT[] = "我没听清，再说一遍好吗？";
+
+#define ARRAY_SIZE(a)           (sizeof(a) / sizeof((a)[0]))
+
+/* ---- 本地短语池：不问云端、随机轮换，保证反应快又有宠物感 ----
+ * 完成语在 CHAT_ACTION_DONE 后播；提示语在 ASR 空结果后播 */
+static const char *PHRASE_DONE[] = {
+    "走完啦！", "呼——到位！", "搞定！", "看，我很棒吧？",
+};
+static const char *PHRASE_REPROMPT[] = {
+    "我没听清，再说一遍好吗？", "嗯？你说啥？没听清呢", "咦，再说一次好吗？",
+};
+static const char *PHRASE_STOP_ACK[] = {
+    "好哒好哒，停啦！", "停好啦！", "收到，站定了！",
+};
 
 /* ---- 私有状态 ---- */
 typedef struct {
@@ -41,6 +59,9 @@ typedef struct {
     esp_timer_handle_t    timeout_timer;    /* LISTENING/THINKING 超时 */
     esp_timer_handle_t    rec_delay_timer;  /* 提示音播完后延迟开录音 */
     uint8_t               asr_empty_cnt;    /* 连续 ASR 空结果计数 */
+    chat_action_t         pending_action;   /* 云端下发、执行中的动作 */
+    bool                  exec_wait;        /* 台词播完后需进 EXECUTING 等动作完成 */
+    bool                  action_done_early;/* 动作先于台词播完就结束了 */
 } conversation_ctx_t;
 
 static conversation_ctx_t s_ctx;
@@ -48,6 +69,68 @@ static conversation_ctx_t s_ctx;
 #define REC_DELAY_MS            350     /* TONE_WAKE 约 280ms，留余量 */
 
 /* ============== 内部工具 ============== */
+
+static void set_state(chat_state_t next);       /* 完整定义见下方 */
+static void arm_timeout(uint64_t ms);
+
+/* 计时型动作（走/转）：完成后需等 CHAT_ACTION_DONE */
+static bool is_timed_action(chat_action_id_t id)
+{
+    return id == CHAT_ACT_WALK_FORWARD || id == CHAT_ACT_WALK_BACKWARD ||
+           id == CHAT_ACT_TURN_LEFT || id == CHAT_ACT_TURN_RIGHT;
+}
+
+/* 播报本地短语池中的一句（伪随机轮换）：排队到 chat_worker 合成，
+ * 成功后发 CHAT_TTS_READY → 播放。不能在事件循环里同步合成 */
+static void speak_local_phrase(const char *const *pool, size_t n)
+{
+    uint32_t idx = (uint32_t)(esp_timer_get_time() / 1000) % n;
+    arm_timeout(THINK_TIMEOUT_MS);
+    set_state(CHAT_STATE_THINKING);
+    svc_ai_chat_say_async(pool[idx]);
+}
+
+/* ASR 文本统一分流（真实语音与 sim 调试命令共用）：
+ * 1) 断网：整条本地指令解析兜底（无 TTS，只提示音）
+ * 2) 停止类安全词：本地立即执行，不过云端
+ * 3) 其余交云端 LLM（function calling 决定动作与台词） */
+static void handle_asr_text(const char *text)
+{
+    if (!svc_wifi_is_connected()) {
+        ESP_LOGW(TAG, "offline: local fallback");
+        if (svc_command_handle_text(text)) {
+            esp_timer_stop(s_ctx.timeout_timer);
+#if CONFIG_CHAT_CONTINUOUS
+            set_state(CHAT_STATE_LISTENING);
+            arm_timeout(LISTEN_TIMEOUT_MS);
+            esp_timer_start_once(s_ctx.rec_delay_timer, REC_DELAY_MS * 1000);
+#else
+            set_state(CHAT_STATE_STANDBY);
+#endif
+        } else {
+            svc_audio_play_tone(SVC_TONE_ERROR);
+            set_state(CHAT_STATE_STANDBY);
+        }
+        return;
+    }
+
+    if (svc_command_is_stop_text(text)) {
+        ESP_LOGI(TAG, "stop fast path: %s", text);
+        svc_command_stop();
+        speak_local_phrase(PHRASE_STOP_ACK, ARRAY_SIZE(PHRASE_STOP_ACK));
+        return;
+    }
+
+    /* 把本地体力值喂给云端，支撑 LLM"累了/抱怨"的情绪表达 */
+    char state[64];
+    snprintf(state, sizeof(state), "[机器人状态] 体力:%d/100（数值越高越累）",
+             (int)svc_command_get_fatigue());
+    svc_ai_chat_set_robot_state(state);
+
+    svc_ai_chat_ask(text);
+    arm_timeout(THINK_TIMEOUT_MS);
+    set_state(CHAT_STATE_THINKING);
+}
 
 static void set_state(chat_state_t next)
 {
@@ -73,6 +156,9 @@ static void set_state(chat_state_t next)
     case CHAT_STATE_THINKING:
     case CHAT_STATE_SPEAKING:
         svc_status_set_led_mode(SVC_LED_ON, 0);
+        break;
+    case CHAT_STATE_EXECUTING:
+        svc_status_set_led_mode(SVC_LED_BLINK, 200);
         break;
     default:
         svc_status_set_led_mode(SVC_LED_BLINK, 1000);
@@ -109,7 +195,10 @@ static void timeout_cb(void *arg)
         break;
     case CHAT_STATE_RECOGNIZING:
     case CHAT_STATE_THINKING:
-        ESP_LOGW(TAG, "cloud timeout");
+    case CHAT_STATE_EXECUTING:
+        ESP_LOGW(TAG, "cloud/execute timeout");
+        s_ctx.exec_wait = false;
+        s_ctx.action_done_early = false;
         abort_to_standby(true);
         break;
     default:
@@ -123,7 +212,7 @@ static void arm_timeout(uint64_t ms)
     esp_timer_start_once(s_ctx.timeout_timer, ms * 1000);
 }
 
-/* ASR 没听出词：语音提示后重新聆听（连续空结果超过上限则回待机） */
+/* ASR 没听出词：宠物化提示语后重新聆听（连续空结果超过上限则回待机） */
 static void reprompt_and_relisten(void)
 {
     if (s_ctx.asr_empty_cnt >= ASR_EMPTY_REPROMPT_MAX) {
@@ -135,12 +224,7 @@ static void reprompt_and_relisten(void)
     s_ctx.asr_empty_cnt++;
     ESP_LOGW(TAG, "asr empty, reprompt (%d/%d)",
              s_ctx.asr_empty_cnt, ASR_EMPTY_REPROMPT_MAX);
-    arm_timeout(THINK_TIMEOUT_MS);
-    set_state(CHAT_STATE_THINKING);
-    /* 异步合成提示音（排队到 chat_worker），成功后发 CHAT_TTS_READY → 播放 → relisten。
-     * 不能在事件循环里同步合成：do_tts 的 HTTP/TLS 会堵住 sys_evt，
-     * 导致 HTTP client 事件投递超时甚至栈溢出 */
-    svc_ai_chat_say_async(ASR_REPROMPT_TEXT);
+    speak_local_phrase(PHRASE_REPROMPT, ARRAY_SIZE(PHRASE_REPROMPT));
 }
 
 /* ============== 事件处理 ============== */
@@ -150,6 +234,9 @@ static void start_listening(void)
 {
     ESP_LOGI(TAG, "start conversation");
     s_ctx.asr_empty_cnt = 0;
+    s_ctx.exec_wait = false;
+    s_ctx.action_done_early = false;
+    s_ctx.pending_action.id = CHAT_ACT_NONE;
     svc_audio_play_tone(SVC_TONE_WAKE);
     set_state(CHAT_STATE_LISTENING);
     arm_timeout(LISTEN_TIMEOUT_MS);
@@ -216,6 +303,23 @@ static void on_audio(int32_t id, void *data)
 
     case AUDIO_PLAYBACK_DONE:
         if (s_ctx.state == CHAT_STATE_SPEAKING) {
+            /* 动作比台词先结束：直接播完成反馈语 */
+            if (s_ctx.action_done_early) {
+                s_ctx.action_done_early = false;
+                s_ctx.exec_wait = false;
+                speak_local_phrase(PHRASE_DONE, ARRAY_SIZE(PHRASE_DONE));
+                break;
+            }
+            /* 台词播完、动作还没完：进 EXECUTING 等动作完成事件。
+             * 执行期间不开麦克风（六足电机声会污染 VAD/ASR，
+             * 也正是旧版"没听清"人格分裂的根源） */
+            if (s_ctx.exec_wait && svc_command_is_busy()) {
+                ESP_LOGI(TAG, "action executing, waiting done");
+                arm_timeout(EXEC_TIMEOUT_MS);
+                set_state(CHAT_STATE_EXECUTING);
+                break;
+            }
+            s_ctx.exec_wait = false;
 #if CONFIG_CHAT_CONTINUOUS
             /* 连续对话：播完自动重新监听（延迟开录避开喇叭尾音） */
             ESP_LOGI(TAG, "continuous: relisten");
@@ -254,29 +358,48 @@ static void on_chat(int32_t id, void *data)
             break;
         }
         s_ctx.asr_empty_cnt = 0;
-        /* 本地动作指令优先：命中直接执行，不请求云端；未命中才走 LLM */
-        if (svc_command_handle_text(text->text)) {
-            ESP_LOGI(TAG, "local command: %s", text->text);
-            esp_timer_stop(s_ctx.timeout_timer);
-#if CONFIG_CHAT_CONTINUOUS
-            /* 连续模式：执行完立即重新监听，方便紧接着说"停" */
-            set_state(CHAT_STATE_LISTENING);
-            arm_timeout(LISTEN_TIMEOUT_MS);
-            esp_timer_start_once(s_ctx.rec_delay_timer, REC_DELAY_MS * 1000);
-#else
-            set_state(CHAT_STATE_STANDBY);
-#endif
-            break;
-        }
-        svc_ai_chat_ask(text->text);
-        arm_timeout(THINK_TIMEOUT_MS);
-        set_state(CHAT_STATE_THINKING);
+        /* 统一分流：停词快通道 / 断网本地兜底 / 云端 LLM function calling */
+        handle_asr_text(text->text);
         break;
     }
 
     case CHAT_LLM_REPLY: {
         chat_text_t *text = (chat_text_t *)data;
         ESP_LOGI(TAG, "reply: %s", text->text);
+        break;
+    }
+
+    case CHAT_ACTION: {
+        /* LLM function calling 下发的动作：立即执行（边说边动）。
+         * THINKING 为主路径；STANDBY 兼容控制台直调 chat ask 的调试场景 */
+        chat_action_t *act = (chat_action_t *)data;
+        if (s_ctx.state != CHAT_STATE_THINKING &&
+            s_ctx.state != CHAT_STATE_STANDBY &&
+            s_ctx.state != CHAT_STATE_SPEAKING) {
+            break;
+        }
+        s_ctx.pending_action = *act;
+        s_ctx.exec_wait = false;
+        s_ctx.action_done_early = false;
+        esp_err_t err = svc_command_execute_action(act);
+        s_ctx.exec_wait = (err == ESP_OK) && is_timed_action(act->id);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "cloud action %d rejected: %s",
+                     (int)act->id, esp_err_to_name(err));
+        }
+        break;
+    }
+
+    case CHAT_ACTION_DONE: {
+        if (s_ctx.state == CHAT_STATE_EXECUTING) {
+            /* 动作完成 → 播本地完成短语（"走完啦"），播完回 LISTENING/STANDBY */
+            s_ctx.exec_wait = false;
+            speak_local_phrase(PHRASE_DONE, ARRAY_SIZE(PHRASE_DONE));
+        } else if (s_ctx.state == CHAT_STATE_SPEAKING ||
+                   s_ctx.state == CHAT_STATE_THINKING) {
+            /* 台词还没播完动作就结束了：标记后由播放完成分支接手 */
+            s_ctx.action_done_early = true;
+        }
         break;
     }
 
@@ -296,9 +419,6 @@ static void on_chat(int32_t id, void *data)
             abort_to_standby(true);
             break;
         }
-        /* 调试：TTS 录音棚级音频先喂 MultiNet 自检（阻塞数秒），
-         * 用于二分"麦克风通路问题"还是"模型问题"，定位后移除 */
-        svc_audio_ww_test_pcm(pcm, samples);
         esp_timer_stop(s_ctx.timeout_timer);
         svc_audio_play_pcm(pcm, samples);   /* 完成后发 AUDIO_PLAYBACK_DONE */
         set_state(CHAT_STATE_SPEAKING);
@@ -364,8 +484,9 @@ static int cmd_sim(int argc, char **argv)
 {
     if (argc < 2) {
         printf("usage: sim <asr text>\n"
-               "  e.g. sim nihao        -> LLM path\n"
-               "       sim <中文指令>   -> local motion (needs UTF-8 terminal)\n");
+               "  e.g. sim nihao        -> LLM (tool calling) path\n"
+               "       sim <中文>       -> stop fast path / LLM (needs UTF-8 terminal)\n"
+               "  offline: full local command fallback\n");
         return 1;
     }
     size_t len = 1;
@@ -385,12 +506,8 @@ static int cmd_sim(int argc, char **argv)
         }
     }
     ESP_LOGI(TAG, "sim asr text: \"%s\"", text);
-    /* 与 CHAT_ASR_RESULT 处理相同的分流：本地动作指令优先，未命中走 LLM */
-    if (svc_command_handle_text(text)) {
-        ESP_LOGI(TAG, "local command: %s", text);
-    } else {
-        svc_ai_chat_ask(text);
-    }
+    /* 与 CHAT_ASR_RESULT 完全相同的分流（停词快通道/断网兜底/云端 LLM） */
+    handle_asr_text(text);
     free(text);
     return 0;
 }
