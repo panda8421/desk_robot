@@ -1,0 +1,40 @@
+menu "Gait Service Configuration"
+
+    config SVC_GAIT_ENABLE
+        bool "Enable Gait (hexapod walking) service"
+        default y
+        help
+            ESP32 acts as a BLE Central playing the phone-app role:
+            connects the GoBLE BLE module on the hexapod and writes
+            GoBLE-format packets (service 0xDFB0, char 0xDFB1) to the
+            ATmega328P controller (Vorpal-based firmware).
+
+    config SVC_GAIT_BLE_NAME
+        string "BLE device name filter (empty = match by GoBLE UUID 0xDFB0)"
+        default ""
+        depends on SVC_GAIT_ENABLE
+        help
+            Leave empty to match any device advertising the GoBLE
+            service UUID 0xDFB0. Set to the module's advertised name
+            (e.g. "BT05") if UUID filtering doesn't hit.
+
+    config SVC_GAIT_PERIOD_MS
+        int "Packet period (ms)"
+        default 50
+        depends on SVC_GAIT_ENABLE
+        help
+            ATmega stands still if no valid packet for 1s and resets the
+            link after 15s; 50ms (20Hz) keeps a comfortable margin.
+
+    config SVC_GAIT_TASK_STACK_SIZE
+        int "Task stack size (bytes)"
+        default 3072
+        depends on SVC_GAIT_ENABLE
+
+    config SVC_GAIT_TASK_PRIORITY
+        int "Task priority"
+        default 4
+        range 1 25
+        depends on SVC_GAIT_ENABLE
+
+endmenu
