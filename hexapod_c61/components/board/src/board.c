@@ -9,6 +9,8 @@
 #include "esp_event.h"
 #include "nvs_flash.h"
 
+#include "board_led.h"
+
 static const char *TAG = "board";
 
 esp_err_t board_init(void)
@@ -23,6 +25,9 @@ esp_err_t board_init(void)
 
     /* 2. 默认事件循环（全局唯一，供所有组件使用） */
     ESP_ERROR_CHECK(esp_event_loop_create_default());
+
+    /* 3. 板载 RGB LED 心跳：500ms 亮/500ms 灭，直观确认固件在跑 */
+    ESP_ERROR_CHECK(board_led_start());
 
     ESP_LOGI(TAG, "board init done");
     return ESP_OK;

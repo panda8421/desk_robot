@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>六足机器人接线图 · ESP32-C61</title>
+<style>
+  :root {
+    --bg: #16181d;
+    --panel: #1f232a;
+    --panel-edge: #2c313a;
+    --text: #d8dce3;
+    --text-dim: #8a919c;
+    --c-power: #e05555;
+    --c-6v: #f2994a;
+    --c-5v: #6fcf7c;
+    --c-i2c: #56c8d8;
+    --c-gnd: #8a919c;
+    --c-tbd: #e8b64c;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    padding: 32px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+  h1 { font-size: 22px; font-weight: 600; margin-bottom: 6px; }
+  .meta { color: var(--text-dim); font-size: 13px; margin-bottom: 24px; }
+  .meta .tbd { color: var(--c-tbd); }
+  .legend { display: flex; gap: 18px; margin-bottom: 20px; font-size: 13px; flex-wrap: wrap; justify-content: center; }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .legend i { width: 22px; height: 0; border-top: 3px solid; display: inline-block; border-radius: 2px; }
+  .legend .gnd i { border-top-style: dashed; }
+  svg { background: var(--panel); border: 1px solid var(--panel-edge); border-radius: 12px; }
+  .net { fill: none; stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round; opacity: 0.55; transition: opacity .15s, stroke-width .15s; cursor: pointer; }
+  .net.power   { stroke: var(--c-power); }
+  .net.v6      { stroke: var(--c-6v); }
+  .net.v5      { stroke: var(--c-5v); }
+  .net.i2c     { stroke: var(--c-i2c); }
+  .net.gnd     { stroke: var(--c-gnd); stroke-dasharray: 6 5; stroke-width: 2; }
+  svg.hovering .net { opacity: 0.12; }
+  svg.hovering .net.active { opacity: 1; stroke-width: 4; filter: drop-shadow(0 0 4px currentColor); }
+  .blk-box { fill: #262b34; stroke: var(--panel-edge); stroke-width: 1.5; rx: 10; }
+  .blk-title { font-size: 15px; font-weight: 600; fill: var(--text); }
+  .blk-sub { font-size: 12px; fill: var(--text-dim); }
+  .blk-pin { font-size: 12.5px; fill: var(--text); font-family: "SF Mono", Consolas, monospace; }
+  .tbd { fill: var(--c-tbd); }
+  .ch { font-size: 11.5px; fill: var(--text-dim); font-family: "SF Mono", Consolas, monospace; }
+  .ch b { fill: var(--text); font-weight: 600; }
+  .tbl { margin-top: 28px; border-collapse: collapse; font-size: 13px; min-width: 640px; }
+  .tbl th, .tbl td { padding: 7px 14px; border-bottom: 1px solid var(--panel-edge); text-align: left; }
+  .tbl th { color: var(--text-dim); font-weight: 500; }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; }
+</style>
+</head>
+<body>
+
+<h1>六足机器人接线图 · ESP32-C61</h1>
+<div class="meta">依据套件参考（reference/hexapod-main/清单表.txt + config.h）· <span class="tbd">C61 引脚未分配，图中标"待定"，分配后更新</span></div>
+
+<div class="legend">
+  <span style="color:var(--c-power)"><i style="border-color:var(--c-power)"></i>电池主回路</span>
+  <span style="color:var(--c-6v)"><i style="border-color:var(--c-6v)"></i>6V 舵机供电</span>
+  <span style="color:var(--c-5v)"><i style="border-color:var(--c-5v)"></i>5V 逻辑供电</span>
+  <span style="color:var(--c-i2c)"><i style="border-color:var(--c-i2c)"></i>I2C 总线</span>
+  <span class="gnd" style="color:var(--c-gnd)"><i></i>GND 共地</span>
+</div>
+
+<svg id="diagram" viewBox="0 0 1180 790" width="100%" style="max-width:1180px">
+
+  <!-- ============ 模块方块（静态） ============ -->
+  <!-- 电池 -->
+  <g>
+    <rect class="blk-box" x="30" y="320" width="150" height="110" rx="10"/>
+    <text class="blk-title" x="105" y="360" text-anchor="middle">3S 航模电池</text>
+    <text class="blk-sub" x="105" y="382" text-anchor="middle">锂电池 11.1V</text>
+    <text class="blk-pin" x="188" y="379" text-anchor="start">+</text>
+    <text class="blk-pin" x="112" y="446" text-anchor="middle">−</text>
+  </g>
+  <!-- 开关 -->
+  <g>
+    <rect class="blk-box" x="240" y="330" width="120" height="90" rx="10"/>
+    <text class="blk-title" x="300" y="368" text-anchor="middle">电源开关</text>
+    <text class="blk-sub" x="300" y="390" text-anchor="middle">整机通断</text>
+    <text class="blk-pin" x="232" y="379" text-anchor="end">+</text>
+    <text class="blk-pin" x="368" y="379" text-anchor="start">+</text>
+    <text class="blk-pin" x="306" y="436" text-anchor="start">−</text>
+  </g>
+  <!-- XL4005 #1 -->
+  <g>
+    <rect class="blk-box" x="430" y="110" width="180" height="100" rx="10"/>
+    <text class="blk-title" x="520" y="145" text-anchor="middle">XL4005 #1</text>
+    <text class="blk-sub" x="520" y="167" text-anchor="middle">降压 → 6V（左侧舵机）</text>
+    <text class="blk-pin" x="422" y="164" text-anchor="end">IN+</text>
+    <text class="blk-pin" x="618" y="164" text-anchor="start">OUT+</text>
+    <text class="blk-pin" x="526" y="226" text-anchor="start">−</text>
+  </g>
+  <!-- XL4005 #2 -->
+  <g>
+    <rect class="blk-box" x="430" y="300" width="180" height="100" rx="10"/>
+    <text class="blk-title" x="520" y="335" text-anchor="middle">XL4005 #2</text>
+    <text class="blk-sub" x="520" y="357" text-anchor="middle">降压 → 6V（右侧舵机）</text>
+    <text class="blk-pin" x="422" y="354" text-anchor="end">IN+</text>
+    <text class="blk-pin" x="618" y="354" text-anchor="start">OUT+</text>
+    <text class="blk-pin" x="526" y="416" text-anchor="start">−</text>
+  </g>
+  <!-- Mini360 -->
+  <g>
+    <rect class="blk-box" x="430" y="480" width="180" height="100" rx="10"/>
+    <text class="blk-title" x="520" y="515" text-anchor="middle">Mini 360</text>
+    <text class="blk-sub" x="520" y="537" text-anchor="middle">降压 → 5V（逻辑供电）</text>
+    <text class="blk-pin" x="422" y="534" text-anchor="end">IN+</text>
+    <text class="blk-pin" x="618" y="534" text-anchor="start">OUT+</text>
+    <text class="blk-pin" x="526" y="596" text-anchor="start">−</text>
+  </g>
+  <!-- ESP32-C61 -->
+  <g>
+    <rect class="blk-box" x="700" y="250" width="200" height="300" rx="10"/>
+    <text class="blk-title" x="800" y="285" text-anchor="middle">ESP32-C61</text>
+    <text class="blk-sub" x="800" y="307" text-anchor="middle">主控</text>
+    <text class="blk-pin" x="716" y="352">SDA → <tspan class="tbd">GPIO 待定</tspan></text>
+    <text class="blk-pin" x="716" y="382">SCL → <tspan class="tbd">GPIO 待定</tspan></text>
+    <text class="blk-pin" x="716" y="412">5V  → VIN</text>
+    <text class="blk-pin" x="716" y="442">GND</text>
+    <text class="blk-pin" x="892" y="304" text-anchor="end">SDA</text>
+    <text class="blk-pin" x="892" y="334" text-anchor="end">SCL</text>
+    <text class="blk-pin" x="692" y="544" text-anchor="end">5V</text>
+    <text class="blk-pin" x="806" y="566">GND</text>
+  </g>
+  <!-- PCA9685 #1 -->
+  <g>
+    <rect class="blk-box" x="980" y="60" width="180" height="300" rx="10"/>
+    <text class="blk-title" x="1070" y="88" text-anchor="middle">PCA9685 #1 <tspan class="tbd" font-size="12">(0x40)</tspan></text>
+    <text class="blk-sub" x="1070" y="106" text-anchor="middle">左侧 3 条腿 × 3 关节</text>
+    <g id="chL"></g>
+    <text class="blk-pin" x="972" y="114" text-anchor="end">VCC</text>
+    <text class="blk-pin" x="972" y="154" text-anchor="end">V+</text>
+    <text class="blk-pin" x="972" y="304" text-anchor="end">SDA</text>
+    <text class="blk-pin" x="972" y="334" text-anchor="end">SCL</text>
+    <text class="blk-pin" x="972" y="354" text-anchor="end">GND</text>
+  </g>
+  <!-- PCA9685 #2 -->
+  <g>
+    <rect class="blk-box" x="980" y="400" width="180" height="300" rx="10"/>
+    <text class="blk-title" x="1070" y="428" text-anchor="middle">PCA9685 #2 <tspan class="tbd" font-size="12">(0x41)</tspan></text>
+    <text class="blk-sub" x="1070" y="446" text-anchor="middle">右侧 3 条腿 × 3 关节</text>
+    <g id="chR"></g>
+    <text class="blk-pin" x="972" y="444" text-anchor="end">VCC</text>
+    <text class="blk-pin" x="972" y="484" text-anchor="end">V+</text>
+    <text class="blk-pin" x="972" y="524" text-anchor="end">SDA</text>
+    <text class="blk-pin" x="972" y="554" text-anchor="end">SCL</text>
+    <text class="blk-pin" x="1076" y="716">GND</text>
+  </g>
+
+  <!-- ============ 连线（JS 生成） ============ -->
+  <g id="nets"></g>
+</svg>
+
+<table class="tbl" id="netTable"></table>
+
+<script>
+// ===== 舵机通道分配（依据套件 config.h：left_legs / right_legs）=====
+// 关节：j1=髋（横向摆动） j2=大腿 j3=膝（小腿）
+const CH_L = [
+  { ch: 0,  leg: "左前", jt: "髋" }, { ch: 1,  leg: "左前", jt: "膝" },
+  { ch: 2,  leg: "左前", jt: "大腿" }, { ch: 5,  leg: "左中", jt: "大腿" },
+  { ch: 7,  leg: "左中", jt: "髋" }, { ch: 10, leg: "左中", jt: "膝" },
+  { ch: 12, leg: "左后", jt: "大腿" }, { ch: 14, leg: "左后", jt: "膝" },
+  { ch: 15, leg: "左后", jt: "髋" },
+];
+const CH_R = [
+  { ch: 0,  leg: "右后", jt: "髋" }, { ch: 1,  leg: "右后", jt: "膝" },
+  { ch: 2,  leg: "右后", jt: "大腿" }, { ch: 5,  leg: "右中", jt: "膝" },
+  { ch: 8,  leg: "右中", jt: "髋" }, { ch: 9,  leg: "右中", jt: "大腿" },
+  { ch: 12, leg: "右前", jt: "大腿" }, { ch: 14, leg: "右前", jt: "膝" },
+  { ch: 15, leg: "右前", jt: "髋" },
+];
+
+// ===== 连线定义（改接线只改这里）=====
+const NETS = [
+  { cls: "power", label: "电池 → 开关", note: "11.1V 主回路",
+    pts: [[180,375],[240,375]] },
+  { cls: "power", label: "开关 → XL4005 #1", note: "开关输出分三路",
+    pts: [[360,375],[390,375],[390,160],[430,160]] },
+  { cls: "power", label: "开关 → XL4005 #2", note: "开关输出分三路",
+    pts: [[360,375],[410,375],[410,350],[430,350]] },
+  { cls: "power", label: "开关 → Mini 360", note: "开关输出分三路",
+    pts: [[360,375],[410,375],[410,530],[430,530]] },
+  { cls: "v6", label: "XL4005 #1 → PCA#1 V+", note: "6V 供左侧舵机",
+    pts: [[610,160],[960,160],[960,150],[980,150]] },
+  { cls: "v6", label: "XL4005 #2 → PCA#2 V+", note: "6V 供右侧舵机",
+    pts: [[610,350],[650,350],[650,220],[925,220],[925,480],[980,480]] },
+  { cls: "v5", label: "Mini360 → PCA#1 VCC", note: "5V 逻辑电",
+    pts: [[610,530],[670,530],[670,110],[980,110]] },
+  { cls: "v5", label: "Mini360 → ESP32-C61 VIN", note: "5V 逻辑电",
+    pts: [[670,540],[700,540]] },
+  { cls: "v5", label: "Mini360 → PCA#2 VCC", note: "5V 逻辑电",
+    pts: [[670,530],[670,610],[915,610],[915,440],[980,440]] },
+  { cls: "i2c", label: "SDA → PCA#1 / PCA#2", note: "C61 GPIO 待定",
+    pts: [[900,300],[980,300]] },
+  { cls: "i2c", label: "SDA → PCA#2", note: "C61 GPIO 待定",
+    pts: [[940,300],[940,520],[980,520]] },
+  { cls: "i2c", label: "SCL → PCA#1 / PCA#2", note: "C61 GPIO 待定",
+    pts: [[900,330],[955,330],[955,550],[980,550]] },
+  { cls: "gnd", label: "GND 共地", note: "电池负极为公共地，所有模块共地",
+    pts: [
+      [[105,430],[105,730]],
+      [[520,580],[520,730]],
+      [[800,550],[800,730]],
+      [[980,350],[975,350],[975,730]],
+      [[1070,700],[1070,730]],
+      [[105,730],[1140,730]],
+    ] },
+];
+
+// 渲染连线
+const svg = document.getElementById("diagram");
+const gNets = document.getElementById("nets");
+NETS.forEach((net, i) => {
+  (Array.isArray(net.pts[0][0]) ? net.pts : [net.pts]).forEach(pts => {
+    const p = document.createElementNS("http://www.w3.org/2000/svg", "polyline");
+    p.setAttribute("points", pts.map(q => q.join(",")).join(" "));
+    p.setAttribute("class", `net ${net.cls}`);
+    p.dataset.idx = i;
+    gNets.appendChild(p);
+  });
+});
+
+// 悬停高亮同一组连线
+svg.addEventListener("mouseover", e => {
+  const t = e.target.closest(".net");
+  if (!t) return;
+  svg.classList.add("hovering");
+  gNets.querySelectorAll(`[data-idx="${t.dataset.idx}"]`).forEach(el => el.classList.add("active"));
+});
+svg.addEventListener("mouseout", e => {
+  const t = e.target.closest(".net");
+  if (!t) return;
+  svg.classList.remove("hovering");
+  gNets.querySelectorAll(".active").forEach(el => el.classList.remove("active"));
+});
+
+// 渲染 PCA 通道列表
+function renderCh(id, list, x0, y0) {
+  const g = document.getElementById(id);
+  list.forEach((s, i) => {
+    const t = document.createElementNS("http://www.w3.org/2000/svg", "text");
+    t.setAttribute("x", x0); t.setAttribute("y", y0 + i * 22);
+    t.setAttribute("class", "ch");
+    t.innerHTML = `<tspan b="1">ch${String(s.ch).padStart(2, " ")}  </tspan>${s.leg}·${s.jt}`;
+    g.appendChild(t);
+  });
+}
+renderCh("chL", CH_L, 992, 140);
+renderCh("chR", CH_R, 992, 480);
+
+// 渲染连线明细表
+const tbl = document.getElementById("netTable");
+tbl.innerHTML = "<tr><th>连线</th><th>类别</th><th>备注</th></tr>" +
+  NETS.map(n => {
+    const color = { power: "var(--c-power)", v6: "var(--c-6v)", v5: "var(--c-5v)", i2c: "var(--c-i2c)", gnd: "var(--c-gnd)" }[n.cls];
+    return `<tr><td>${n.label}</td><td><span class="dot" style="background:${color}"></span></td><td style="color:var(--text-dim)">${n.note}</td></tr>`;
+  }).join("");
+</script>
+</body>
+</html>
