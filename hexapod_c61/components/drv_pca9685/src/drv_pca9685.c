@@ -231,13 +231,14 @@ static int cmd_pca(int argc, char **argv)
 
 /* ============================ 舵机接口 ============================ */
 
-/* 舵机脉冲参数：500~2500µs 对应 0~180°（MG90S 标准） */
-#define SERVO_PULSE_MIN_US      500
-#define SERVO_PULSE_MAX_US      2500
-#define SERVO_ANGLE_MAX_DEG     180
-#define SERVO_PULSE_RANGE_US    (SERVO_PULSE_MAX_US - SERVO_PULSE_MIN_US)
+/* 舵机刻度：与套件 config.h 完全一致（作者按装配实际行程标定）
+ * 125 tick≈610µs / 350≈1707µs / 575≈2805µs，offset 校准值也基于此坐标系 */
+#define SERVO_TICK_MIN      125     /* 0° */
+#define SERVO_TICK_MID      350     /* 90° */
+#define SERVO_TICK_MAX      575     /* 180° */
+#define SERVO_ANGLE_MAX_DEG 180
 
-/* 角度 -> PCA9685 tick（4096 tick = 20ms 周期，即 1 tick ≈ 4.88µs） */
+/* 角度 -> PCA9685 tick（线性映射，与套件 AdafruitServo API 行为一致） */
 static uint16_t servo_angle_to_ticks(float angle)
 {
     if (angle < 0.0f) {
@@ -246,9 +247,7 @@ static uint16_t servo_angle_to_ticks(float angle)
     if (angle > SERVO_ANGLE_MAX_DEG) {
         angle = SERVO_ANGLE_MAX_DEG;
     }
-    float pulse_us = SERVO_PULSE_MIN_US + angle / SERVO_ANGLE_MAX_DEG * SERVO_PULSE_RANGE_US;
-    uint32_t ticks = (uint32_t)(pulse_us * 4096.0f / 20000.0f + 0.5f);
-    return (uint16_t)ticks;
+    return (uint16_t)(SERVO_TICK_MIN + angle / SERVO_ANGLE_MAX_DEG * (SERVO_TICK_MAX - SERVO_TICK_MIN) + 0.5f);
 }
 
 /* 设某通道舵机角度 */
