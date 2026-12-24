@@ -13,6 +13,7 @@
 #include "board_i2c.h"
 #include "console_cmd.h"
 #include "drv_display.h"
+#include "drv_pca9685.h"
 #include "svc_gait.h"
 
 static const char *TAG = "main";
@@ -81,6 +82,7 @@ static void console_cmds_register(void)
     };
     console_cmd_add(&i2c_scan_cmd);
     drv_display_register_console_cmds();
+    drv_pca9685_register_console_cmds();
     svc_gait_register_console_cmds();
 }
 
@@ -110,7 +112,10 @@ static void app_init(void)
                  BOARD_I2C_SDA_GPIO, BOARD_I2C_SCL_GPIO);
     }
 
-    /* 5. 控制台命令（横切汇总，与启动顺序无关） */
+    /* 5. PCA9685 双模块：挂共享总线 + 寄存器读写验证；失败仅告警不阻塞 */
+    ESP_ERROR_CHECK(drv_pca9685_init());
+
+    /* 6. 控制台命令（横切汇总，与启动顺序无关） */
     console_cmds_register();
 
     ESP_LOGI(TAG, "hexapod_c61 init done");
