@@ -229,14 +229,88 @@ static int cmd_pca(int argc, char **argv)
     return 1;
 }
 
+/* ============================ 舵机接口 ============================ */
+
+/* 舵机脉冲参数：500~2500µs 对应 0~180°（MG90S 标准） */
+#define SERVO_PULSE_MIN_US      500
+#define SERVO_PULSE_MAX_US      2500
+#define SERVO_ANGLE_MAX_DEG     180
+#define SERVO_PULSE_RANGE_US    (SERVO_PULSE_MAX_US - SERVO_PULSE_MIN_US)
+
+/* 角度 -> PCA9685 tick（4096 tick = 20ms 周期，即 1 tick ≈ 4.88µs） */
+static uint16_t servo_angle_to_ticks(float angle)
+{
+    if (angle < 0.0f) {
+        angle = 0.0f;
+    }
+    if (angle > SERVO_ANGLE_MAX_DEG) {
+        angle = SERVO_ANGLE_MAX_DEG;
+    }
+    float pulse_us = SERVO_PULSE_MIN_US + angle / SERVO_ANGLE_MAX_DEG * SERVO_PULSE_RANGE_US;
+    uint32_t ticks = (uint32_t)(pulse_us * 4096.0f / 20000.0f + 0.5f);
+    return (uint16_t)ticks;
+}
+
+/* 设某通道舵机角度 */
+static esp_err_t servo_set_angle(int idx, uint8_t ch, float angle)
+{
+    esp_err_t err = pwm_wake(idx);      /* 确保 50Hz 引擎在跑（幂等） */
+    if (err != ESP_OK) {
+        return err;
+    }
+    return led_write(idx, ch, 0, servo_angle_to_ticks(angle));
+}
+
+/* ============================ 控制台命令：servo ============================ */
+
+/* 行程扫描：0°->90°->180°->90°->0°，验证舵机行程与方向 */
+static esp_err_t servo_sweep(int idx, uint8_t ch)
+{
+    static const float path[] = { 0, 90, 180, 90, 0 };
+    esp_err_t err = ESP_OK;
+    for (int i = 0; i < (int)(sizeof(path) / sizeof(path[0])) && err == ESP_OK; i++) {
+        printf("  angle=%.0f\n", path[i]);
+        err = servo_set_angle(idx, ch, path[i]);
+        vTaskDelay(pdMS_TO_TICKS(800));     /* 舵机走到位需要时间 */
+    }
+    return err;
+}
+
+static int cmd_servo(int argc, char **argv)
+{
+    if (argc < 4) {
+        printf("usage: servo <0x40|0x41> <ch 0-15> <angle 0-180|sweep>\n");
+        printf("  例: servo 40 0 90    -> 0x40 板 ch0 转到 90°\n");
+        printf("      servo 41 3 sweep -> 0x41 板 ch3 行程扫描\n");
+        return 1;
+    }
+    int idx = (uint8_t)strtoul(argv[1], NULL, 16) == DRV_PCA_ADDR_RIGHT ? 1 : 0;
+    int ch = atoi(argv[2]);
+    if (!s_pca[idx].inited) {
+        printf("PCA9685 0x%02X not mounted\n", s_addr[idx]);
+        return 1;
+    }
+    if (strcmp(argv[3], "sweep") == 0) {
+        printf("sweep 0x%02X ch%d...\n", s_addr[idx], ch);
+        esp_err_t err = servo_sweep(idx, ch);
+        printf("sweep done: %s\n", esp_err_to_name(err));
+        return err == ESP_OK ? 0 : 1;
+    }
+    float angle = (float)atof(argv[3]);
+    esp_err_t err = servo_set_angle(idx, ch, angle);
+    printf("0x%02X ch%d -> %.0f deg: %s\n", s_addr[idx], ch, angle, esp_err_to_name(err));
+    return err == ESP_OK ? 0 : 1;
+}
+
 void drv_pca9685_register_console_cmds(void)
 {
-    const esp_console_cmd_t cmd = {
-        .command = "pca",
-        .help = "PCA9685: pca <info|wake|ch|pin ...>",
-        .func = cmd_pca,
+    const esp_console_cmd_t cmds[] = {
+        { .command = "pca",    .help = "PCA9685: pca <info|wake|ch|pin ...>", .func = cmd_pca },
+        { .command = "servo",  .help = "Servo: servo <addr> <ch> <angle|sweep>", .func = cmd_servo },
     };
-    if (console_cmd_add(&cmd) != ESP_OK) {
-        ESP_LOGW(TAG, "register 'pca' cmd failed");
+    for (int i = 0; i < (int)(sizeof(cmds) / sizeof(cmds[0])); i++) {
+        if (console_cmd_add(&cmds[i]) != ESP_OK) {
+            ESP_LOGW(TAG, "register '%s' cmd failed", cmds[i].command);
+        }
     }
 }
