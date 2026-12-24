@@ -15,6 +15,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "driver/i2c_master.h"
+#include "board.h"
 #include "board_i2c.h"
 #include "console_cmd.h"
 
@@ -130,7 +131,7 @@ esp_err_t drv_pca9685_init(void)
         i2c_device_config_t dev_cfg = {
             .dev_addr_length = I2C_ADDR_BIT_LEN_7,
             .device_address = s_addr[i],
-            .scl_speed_hz = 50000,      /* 与 OLED 一致：总线当前跑 50kHz */
+            .scl_speed_hz = BOARD_OLED_I2C_FREQ_HZ,   /* 与全总线一致，统一由 board.h 配置 */
         };
         esp_err_t err = i2c_master_bus_add_device(bus, &dev_cfg, &s_pca[i].dev);
         if (err != ESP_OK) {

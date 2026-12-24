@@ -351,9 +351,15 @@ static int cmd_disp(int argc, char **argv)
         drv_display_clear();
         drv_display_flush();
     } else if (strcmp(argv[1], "on") == 0) {
-        ESP_ERROR_CHECK(drv_display_start());
+        esp_err_t e = drv_display_start();
+        if (e != ESP_OK) {
+            printf("display on failed: %s\n", esp_err_to_name(e));
+        }
     } else if (strcmp(argv[1], "off") == 0) {
-        ESP_ERROR_CHECK(drv_display_stop());
+        esp_err_t e = drv_display_stop();
+        if (e != ESP_OK) {
+            printf("display off failed: %s\n", esp_err_to_name(e));
+        }
     } else if (strcmp(argv[1], "invert") == 0) {
         static bool inv = false;
         inv = !inv;
@@ -365,10 +371,12 @@ static int cmd_disp(int argc, char **argv)
         /* 运行时重新初始化（调试用）：区分上电瞬态失败与硬件信号问题 */
         esp_err_t e = drv_display_init(NULL);
         if (e == ESP_OK) {
-            ESP_ERROR_CHECK(drv_display_start());
+            e = drv_display_start();
+        }
+        if (e == ESP_OK) {
             printf("display init+start ok\n");
         } else {
-            printf("display init failed: %s\n", esp_err_to_name(e));
+            printf("display init/start failed: %s\n", esp_err_to_name(e));
         }
     } else if (strcmp(argv[1], "test") == 0) {
         disp_test_pattern();

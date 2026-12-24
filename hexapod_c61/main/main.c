@@ -102,10 +102,14 @@ static void app_init(void)
     ESP_ERROR_CHECK(svc_gait_init());
     ESP_ERROR_CHECK(svc_gait_start());
 
-    /* 4. OLED 显示：接在共享 I2C 总线上；未接线时仅告警不阻塞启动 */
+    /* 4. OLED 显示：接在共享 I2C 总线上；任何失败仅告警不阻塞启动
+     *    （教训：此处曾用 ESP_ERROR_CHECK，总线异常时导致 panic 重启循环） */
     if (drv_display_init(NULL) == ESP_OK) {
-        ESP_ERROR_CHECK(drv_display_start());
-        boot_splash();
+        if (drv_display_start() == ESP_OK) {
+            boot_splash();
+        } else {
+            ESP_LOGW(TAG, "OLED start failed (bus error), display disabled");
+        }
     } else {
         ESP_LOGW(TAG, "OLED not detected (skipped), check wiring: "
                       "VCC->3V3 GND->GND SDA->GPIO%d SCL->GPIO%d",
@@ -113,7 +117,11 @@ static void app_init(void)
     }
 
     /* 5. PCA9685 双模块：挂共享总线 + 寄存器读写验证；失败仅告警不阻塞 */
-    ESP_ERROR_CHECK(drv_pca9685_init());
+    esp_err_t pca_err = drv_pca9685_init();
+    if (pca_err != ESP_OK) {
+        ESP_LOGW(TAG, "PCA9685 init failed: %s, servo outputs unavailable",
+                 esp_err_to_name(pca_err));
+    }
 
     /* 6. 控制台命令（横切汇总，与启动顺序无关） */
     console_cmds_register();

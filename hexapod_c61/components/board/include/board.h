@@ -20,7 +20,7 @@ extern "C" {
 #define BOARD_I2C_SCL_GPIO          GPIO_NUM_5
 
 /* ---- OLED 显示屏（0.96" SSD1315 128x64，SSD1306 兼容，I2C 4 脚模组） ---- */
-#define BOARD_OLED_I2C_FREQ_HZ      50000        /* 杜邦线走线信号余量不足，降到 50k（后续补上拉电阻可升回 400k） */
+#define BOARD_OLED_I2C_FREQ_HZ      50000        /* 实测：400k 崩溃、100k 长传输失败、50k 全链路稳定；杜邦线+上拉条件所限 */
 #define BOARD_OLED_I2C_ADDR         0x3C         /* 7 位地址（SA0=0，个别模组为 0x3D） */
 #define BOARD_OLED_WIDTH            128
 #define BOARD_OLED_HEIGHT           64
