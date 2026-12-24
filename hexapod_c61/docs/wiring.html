@@ -60,7 +60,7 @@
 <body>
 
 <h1>六足机器人接线图 · ESP32-C61</h1>
-<div class="meta">依据套件参考（reference/hexapod-main/清单表.txt + config.h）· <span class="tbd">C61 引脚未分配，图中标"待定"，分配后更新</span></div>
+<div class="meta">依据套件参考（reference/hexapod-main/清单表.txt + config.h）· I2C 总线 GPIO4/5 已实测通过（OLED @50kHz），PCA9685 待接线</div>
 
 <div class="legend">
   <span style="color:var(--c-power)"><i style="border-color:var(--c-power)"></i>电池主回路</span>
@@ -70,7 +70,7 @@
   <span class="gnd" style="color:var(--c-gnd)"><i></i>GND 共地</span>
 </div>
 
-<svg id="diagram" viewBox="0 0 1180 790" width="100%" style="max-width:1180px">
+<svg id="diagram" viewBox="0 0 1180 950" width="100%" style="max-width:1180px">
 
   <!-- ============ 模块方块（静态） ============ -->
   <!-- 电池 -->
@@ -129,7 +129,19 @@
     <text class="blk-pin" x="892" y="304" text-anchor="end">SDA</text>
     <text class="blk-pin" x="892" y="334" text-anchor="end">SCL</text>
     <text class="blk-pin" x="692" y="544" text-anchor="end">5V</text>
+    <text class="blk-pin" x="692" y="504" text-anchor="end">3V3</text>
     <text class="blk-pin" x="806" y="566">GND</text>
+  </g>
+  <!-- OLED 显示屏 -->
+  <g>
+    <rect class="blk-box" x="980" y="760" width="220" height="100" rx="10"/>
+    <text class="blk-title" x="1090" y="795" text-anchor="middle">OLED SSD1315</text>
+    <text class="blk-sub" x="1090" y="817" text-anchor="middle">128×64 黄蓝双色 · 状态显示</text>
+    <text class="blk-sub" x="1090" y="835" text-anchor="middle">@0x3C（挂共享 I2C 总线）</text>
+    <text class="blk-pin" x="972" y="794" text-anchor="end">SDA</text>
+    <text class="blk-pin" x="972" y="824" text-anchor="end">SCL</text>
+    <text class="blk-pin" x="1066" y="774" text-anchor="middle">VCC ← 3V3</text>
+    <text class="blk-pin" x="1096" y="876" text-anchor="middle">GND</text>
   </g>
   <!-- PCA9685 #1 -->
   <g>
@@ -199,21 +211,28 @@ const NETS = [
   { cls: "v5", label: "Mini360 → ESP32-C61 VIN", note: "5V 逻辑电",
     pts: [[670,540],[700,540]] },
   { cls: "v5", label: "Mini360 → PCA#2 VCC", note: "5V 逻辑电",
-    pts: [[670,530],[670,610],[915,610],[915,440],[980,440]] },
+    pts: [[670,530],[670,590],[915,590],[915,440],[980,440]] },
+  { cls: "v5", label: "C61 3V3 → OLED VCC", note: "3.3V 供电（OLED 引脚电平兼容）",
+    pts: [[700,500],[640,500],[640,740],[1060,740],[1060,760]] },
   { cls: "i2c", label: "SDA → PCA#1 / PCA#2", note: "GPIO4",
     pts: [[900,300],[980,300]] },
   { cls: "i2c", label: "SDA → PCA#2", note: "GPIO4",
     pts: [[940,300],[940,520],[980,520]] },
   { cls: "i2c", label: "SCL → PCA#1 / PCA#2", note: "GPIO5",
     pts: [[900,330],[955,330],[955,550],[980,550]] },
+  { cls: "i2c", label: "SDA → OLED", note: "GPIO4",
+    pts: [[940,520],[940,790],[980,790]] },
+  { cls: "i2c", label: "SCL → OLED", note: "GPIO5",
+    pts: [[955,550],[955,820],[980,820]] },
   { cls: "gnd", label: "GND 共地", note: "电池负极为公共地，所有模块共地",
     pts: [
-      [[105,430],[105,730]],
-      [[520,580],[520,730]],
-      [[800,550],[800,730]],
-      [[980,350],[975,350],[975,730]],
-      [[1070,700],[1070,730]],
-      [[105,730],[1140,730]],
+      [[105,430],[105,900]],
+      [[520,580],[520,900]],
+      [[800,550],[800,900]],
+      [[980,350],[975,350],[975,900]],
+      [[1070,700],[1070,900]],
+      [[1090,860],[1090,900]],
+      [[105,900],[1140,900]],
     ] },
 ];
 

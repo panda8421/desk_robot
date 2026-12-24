@@ -33,6 +33,19 @@ static void print_chip_info(void)
 }
 
 /**
+ * @brief  开机画面：边框 + 双眼（极简脸），上电即有显示内容
+ * @note   避免启动后显存为空导致"屏不亮"的误会
+ */
+static void boot_splash(void)
+{
+    drv_display_clear();
+    drv_display_rect_frame(0, 0, drv_display_width(), drv_display_height(), true);
+    drv_display_fill_rect(24, 20, 16, 16, true);    /* 左眼 */
+    drv_display_fill_rect(88, 20, 16, 16, true);    /* 右眼 */
+    drv_display_flush();
+}
+
+/**
  * @brief  控制台命令：i2c scan（扫描共享总线上有应答的 7 位地址）
  * @note   预期器件：0x3C(OLED)、0x40/0x41(PCA9685)；接一件验一件
  */
@@ -90,6 +103,7 @@ static void app_init(void)
     /* 4. OLED 显示：接在共享 I2C 总线上；未接线时仅告警不阻塞启动 */
     if (drv_display_init(NULL) == ESP_OK) {
         ESP_ERROR_CHECK(drv_display_start());
+        boot_splash();
     } else {
         ESP_LOGW(TAG, "OLED not detected (skipped), check wiring: "
                       "VCC->3V3 GND->GND SDA->GPIO%d SCL->GPIO%d",
