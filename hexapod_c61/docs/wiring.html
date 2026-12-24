@@ -122,8 +122,8 @@
     <rect class="blk-box" x="700" y="250" width="200" height="300" rx="10"/>
     <text class="blk-title" x="800" y="285" text-anchor="middle">ESP32-C61</text>
     <text class="blk-sub" x="800" y="307" text-anchor="middle">主控</text>
-    <text class="blk-pin" x="716" y="352">SDA → <tspan class="tbd">GPIO 待定</tspan></text>
-    <text class="blk-pin" x="716" y="382">SCL → <tspan class="tbd">GPIO 待定</tspan></text>
+    <text class="blk-pin" x="716" y="352">SDA → GPIO4</text>
+    <text class="blk-pin" x="716" y="382">SCL → GPIO5</text>
     <text class="blk-pin" x="716" y="412">5V  → VIN</text>
     <text class="blk-pin" x="716" y="442">GND</text>
     <text class="blk-pin" x="892" y="304" text-anchor="end">SDA</text>
@@ -200,11 +200,11 @@ const NETS = [
     pts: [[670,540],[700,540]] },
   { cls: "v5", label: "Mini360 → PCA#2 VCC", note: "5V 逻辑电",
     pts: [[670,530],[670,610],[915,610],[915,440],[980,440]] },
-  { cls: "i2c", label: "SDA → PCA#1 / PCA#2", note: "C61 GPIO 待定",
+  { cls: "i2c", label: "SDA → PCA#1 / PCA#2", note: "GPIO4",
     pts: [[900,300],[980,300]] },
-  { cls: "i2c", label: "SDA → PCA#2", note: "C61 GPIO 待定",
+  { cls: "i2c", label: "SDA → PCA#2", note: "GPIO4",
     pts: [[940,300],[940,520],[980,520]] },
-  { cls: "i2c", label: "SCL → PCA#1 / PCA#2", note: "C61 GPIO 待定",
+  { cls: "i2c", label: "SCL → PCA#1 / PCA#2", note: "GPIO5",
     pts: [[900,330],[955,330],[955,550],[980,550]] },
   { cls: "gnd", label: "GND 共地", note: "电池负极为公共地，所有模块共地",
     pts: [

@@ -10,7 +10,9 @@
 #include "esp_chip_info.h"
 
 #include "board.h"
+#include "board_i2c.h"
 #include "console_cmd.h"
+#include "drv_display.h"
 #include "svc_gait.h"
 
 static const char *TAG = "main";
@@ -31,11 +33,41 @@ static void print_chip_info(void)
 }
 
 /**
+ * @brief  控制台命令：i2c scan（扫描共享总线上有应答的 7 位地址）
+ * @note   预期器件：0x3C(OLED)、0x40/0x41(PCA9685)；接一件验一件
+ */
+static int cmd_i2c_scan(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    uint8_t addrs[16];
+    int found = board_i2c_scan(addrs, sizeof(addrs));
+    if (found == 0) {
+        printf("no device answered (sda=%d scl=%d)\n",
+               BOARD_I2C_SDA_GPIO, BOARD_I2C_SCL_GPIO);
+        return 1;
+    }
+    printf("%d device(s):", found);
+    for (int i = 0; i < found; i++) {
+        printf(" 0x%02X", addrs[i]);
+    }
+    printf("\n");
+    return 0;
+}
+
+/**
  * @brief  注册所有组件的控制台命令（横切汇总，与启动顺序无关）
  * @note   以后新增组件时只需在此函数追加一行
  */
 static void console_cmds_register(void)
 {
+    const esp_console_cmd_t i2c_scan_cmd = {
+        .command = "i2c",
+        .help = "Shared I2C bus: i2c scan",
+        .func = cmd_i2c_scan,
+    };
+    console_cmd_add(&i2c_scan_cmd);
+    drv_display_register_console_cmds();
     svc_gait_register_console_cmds();
 }
 
@@ -55,7 +87,16 @@ static void app_init(void)
     ESP_ERROR_CHECK(svc_gait_init());
     ESP_ERROR_CHECK(svc_gait_start());
 
-    /* 4. 控制台命令（横切汇总，与启动顺序无关） */
+    /* 4. OLED 显示：接在共享 I2C 总线上；未接线时仅告警不阻塞启动 */
+    if (drv_display_init(NULL) == ESP_OK) {
+        ESP_ERROR_CHECK(drv_display_start());
+    } else {
+        ESP_LOGW(TAG, "OLED not detected (skipped), check wiring: "
+                      "VCC->3V3 GND->GND SDA->GPIO%d SCL->GPIO%d",
+                 BOARD_I2C_SDA_GPIO, BOARD_I2C_SCL_GPIO);
+    }
+
+    /* 5. 控制台命令（横切汇总，与启动顺序无关） */
     console_cmds_register();
 
     ESP_LOGI(TAG, "hexapod_c61 init done");

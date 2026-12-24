@@ -2427,6 +2427,13 @@ CONFIG_WIFI_PROV_STA_ALL_CHANNEL_SCAN=y
 # end of Wi-Fi Provisioning Manager
 
 #
+# Display Driver Configuration
+#
+CONFIG_DRV_DISPLAY_ENABLE=y
+CONFIG_DRV_DISPLAY_TYPE="SSD1315"
+# end of Display Driver Configuration
+
+#
 # Gait Service Configuration
 #
 CONFIG_SVC_GAIT_ENABLE=y

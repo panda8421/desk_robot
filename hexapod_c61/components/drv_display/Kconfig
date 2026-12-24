@@ -1,0 +1,17 @@
+menu "Display Driver Configuration"
+
+    config DRV_DISPLAY_ENABLE
+        bool "Enable display driver"
+        default y
+        help
+            Compile the display driver into firmware.
+            Disable to build without the OLED (headless firmware).
+
+    config DRV_DISPLAY_TYPE
+        string "Display IC model"
+        default "SSD1315"
+        depends on DRV_DISPLAY_ENABLE
+        help
+            Display controller IC, e.g. SSD1306, SSD1315, ST7789.
+
+endmenu
